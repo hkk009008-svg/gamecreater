@@ -26,6 +26,7 @@ import io
 import json
 import re
 import shlex
+import subprocess
 import sys
 from pathlib import Path
 
@@ -365,53 +366,270 @@ def _command_start(words: list[str]) -> int:
     return i
 
 
+class _Context:
+    """One command's scan: the original line, the tool's working directory
+    (for alias lookups) and a lookup cache shared by both passes."""
+
+    def __init__(self, text: str, cwd: str | None):
+        self.text = text
+        self.cwd = cwd
+        self.aliases: dict[tuple[str, ...], tuple[str | None, str | None]] = {}
+
+
 def _relabel(findings: list[Finding], where: str) -> list[Finding]:
     return [Finding("wrapped", f"a git push runs inside {where}")
             if finding.kind == "push" else finding for finding in findings]
 
 
-def _scan_git(args: list[str]) -> list[Finding]:
+# Git refuses an alias that shadows one of its own commands, so these
+# names never need an alias lookup. Anything else might be an alias.
+_GIT_BUILTINS = frozenset("""
+    add am annotate apply archive bisect blame branch bugreport bundle cat-file
+    check-attr check-ignore check-mailmap check-ref-format checkout
+    checkout-index cherry cherry-pick citool clean clone column commit
+    commit-graph commit-tree config count-objects credential describe diagnose
+    diff diff-files diff-index diff-tree difftool fast-export fast-import fetch
+    fetch-pack filter-branch fmt-merge-msg for-each-ref for-each-repo
+    format-patch fsck gc get-tar-commit-id grep gui hash-object help hook
+    index-pack init init-db instaweb interpret-trailers log ls-files ls-remote
+    ls-tree mailinfo mailsplit maintenance merge merge-base merge-file
+    merge-tree mergetool mktag mktree multi-pack-index mv name-rev notes
+    pack-objects pack-refs patch-id prune prune-packed pull push range-diff
+    read-tree rebase receive-pack reflog remote repack replace request-pull
+    rerere reset restore rev-list rev-parse revert rm shortlog show
+    show-branch show-index show-ref sparse-checkout stage stash status
+    stripspace submodule switch symbolic-ref tag unpack-file unpack-objects
+    update-index update-ref update-server-info upload-archive upload-pack var
+    verify-commit verify-pack verify-tag version whatchanged worktree
+    write-tree""".split())
+# Commands that publish repository content without the named-remote check.
+_GIT_PUBLISHING = {"send-pack", "http-push", "send-email"}
+_GIT_PUBLISHING_ACTIONS = {"subtree": {"push"}, "lfs": {"push"},
+                           "svn": {"dcommit", "set-tree"}, "p4": {"submit"}}
+# Global options that change which configuration an alias lookup reads.
+_GIT_CONFIG_SELECTORS = {"-C", "-c", "--git-dir", "--work-tree",
+                         "--namespace", "--config-env", "--bare"}
+
+
+def _git_alias(name: str, selectors: list[str],
+               ctx: _Context) -> tuple[str | None, str | None]:
+    """(alias value or None, error or None) for `git <selectors> <name>`.
+
+    Reads configuration only; never runs the alias. Cached per command.
+    """
+    key = (*selectors, name)
+    if key not in ctx.aliases:
+        try:
+            proc = subprocess.run(
+                ["git", *selectors, "config", "--get", f"alias.{name}"],
+                cwd=ctx.cwd, capture_output=True, text=True, timeout=10,
+                stdin=subprocess.DEVNULL)
+            if proc.returncode == 0:
+                ctx.aliases[key] = (proc.stdout.strip(), None)
+            elif proc.returncode == 1 and not proc.stdout.strip():
+                ctx.aliases[key] = (None, None)  # not an alias
+            else:
+                ctx.aliases[key] = (None, f"git config exited {proc.returncode}")
+        except (OSError, UnicodeError, subprocess.TimeoutExpired) as exc:
+            ctx.aliases[key] = (None, type(exc).__name__)
+    return ctx.aliases[key]
+
+
+def _scan_alias(name: str, value: str, rest: list[str], ctx: _Context,
+                posix: bool, depth: int) -> list[Finding]:
+    if value.startswith("!"):
+        found = _scan_text(value[1:], ctx, depth + 1)
+    else:
+        try:
+            words = shlex.split(value)
+        except ValueError:
+            words = None
+        found = (_scan_git(words + rest, ctx, posix, depth + 1) if words
+                 else [Finding("push")] if "push" in value.lower() else [])
+    return [Finding("alias", f"git alias `{name}` runs a push")
+            if finding.kind in ("push", "wrapped") else finding
+            for finding in found]
+
+
+def _scan_git(args: list[str], ctx: _Context, posix: bool, depth: int,
+              aliases: bool = True) -> list[Finding]:
+    if depth > _MAX_DEPTH:
+        return []  # an alias loop; Git itself refuses to run it
     i = 0
+    selectors: list[str] = []
     while i < len(args):
         word = _bare(args[i])
-        if word in GIT_GLOBAL_OPTIONS_WITH_VALUE:
+        option = word.split("=", 1)[0]
+        if not word.strip("\\"):
+            i += 1  # an escaped line break seen by the Windows-rules pass
+        elif word in GIT_GLOBAL_OPTIONS_WITH_VALUE:
+            if word in _GIT_CONFIG_SELECTORS and i + 1 < len(args):
+                selectors += [word, _unquote_word(args[i + 1])]
             i += 2
         elif word.startswith("-"):
+            if option in _GIT_CONFIG_SELECTORS:
+                selectors.append(_unquote_word(args[i]))
             i += 1
         else:
             break
-    if i < len(args) and _bare(args[i]).lower() == "push":
+    if i >= len(args):
+        return []
+    sub = _bare(args[i]).lower()
+    rest = args[i + 1:]
+    positional = [_bare(word).lower() for word in rest
+                  if not _bare(word).startswith("-")]
+    if sub == "push":
         return [Finding("push")]
+    if sub in _GIT_PUBLISHING:
+        return [Finding("publish", f"`git {sub}` publishes outside the "
+                        "named-remote visibility preflight")]
+    actions = _GIT_PUBLISHING_ACTIONS.get(sub)
+    if actions:
+        hit = (set(positional) & actions if sub == "subtree"
+               else set(positional[:1]) & actions)
+        return [Finding("publish", f"`git {sub} {sorted(hit)[0]}` publishes "
+                        "outside the named-remote visibility preflight")] if hit else []
+    if sub == "submodule" and "foreach" in positional:
+        script = rest[[_bare(word).lower() for word in rest].index("foreach") + 1:]
+        while script and _bare(script[0]).startswith("-"):
+            script = script[1:]
+        return _relabel(_scan_text(" ".join(_unquote_word(w) for w in script),
+                                   ctx, depth + 1), "`git submodule foreach`")
+    if not re.fullmatch(r"[a-z][a-z0-9-]*", sub):
+        # $(...), $VAR, %VAR%: the subcommand is only known when it runs.
+        return [Finding("dynamic", "the git subcommand is computed when the "
+                        "command runs and the line mentions push")] \
+            if "push" in ctx.text.lower() else []
+    if sub in _GIT_BUILTINS or not aliases or posix:
+        # Alias lookups use the Windows-rules pass, whose words keep
+        # backslash paths intact for -C; the POSIX pass would mangle them.
+        return []
+    value, error = _git_alias(sub, selectors, ctx)
+    if error:
+        return [Finding("alias", f"could not read whether `git {sub}` is an "
+                        f"alias that pushes ({error})")]
+    if value is None:
+        return []
+    return _scan_alias(sub, value, rest, ctx, posix, depth)
+
+
+_GH_ACTION = ("; the visibility preflight covers only `git push <remote>`, "
+              "and publication and visibility changes are acts AGENTS.md "
+              "reserves to the user")
+
+
+def _gh_flag(words: list[str], name: str) -> tuple[bool, str]:
+    """(present, value) for a long gh flag given as --name, --name=v or --name v."""
+    for index, word in enumerate(words):
+        if word == name:
+            following = words[index + 1] if index + 1 < len(words) else ""
+            return True, "" if following.startswith("-") else following
+        if word.startswith(name + "="):
+            return True, word.split("=", 1)[1]
+    return False, ""
+
+
+def _gh_bool(words: list[str], name: str) -> bool:
+    present, value = _gh_flag(words, name)
+    if not present:
+        return False
+    return not (any(word.startswith(name + "=") for word in words)
+                and value.lower() in {"false", "0"})
+
+
+def _scan_gh(args: list[str]) -> list[Finding]:
+    """gh commands that publish content or widen visibility.
+
+    `gh pr create` is not listed: without a terminal it refuses an unpushed
+    branch rather than pushing it.
+    """
+    words = [_bare(word) for word in args]
+    positional: list[str] = []
+    i = 0
+    while i < len(words) and len(positional) < 2:
+        if words[i] in ("-R", "--repo"):
+            i += 2
+            continue
+        if not words[i].startswith("-"):
+            positional.append(words[i].lower())
+        i += 1
+    command = " ".join(positional)
+    if command in ("repo create", "repo new"):
+        widened = [flag for flag in ("--public", "--internal", "--push")
+                   if _gh_bool(words, flag)]
+        if widened:
+            return [Finding("gh", f"`gh {command} {widened[0]}` creates a "
+                            "non-private repository or pushes to it" + _GH_ACTION)]
+    elif command == "repo edit":
+        present, value = _gh_flag(words, "--visibility")
+        if present and value.lower() != "private":
+            return [Finding("gh", "`gh repo edit --visibility` widens "
+                            "repository visibility" + _GH_ACTION)]
+    elif command in ("release create", "release new"):
+        draft = (_gh_bool(words, "--draft")
+                 or any(re.fullmatch(r"-[A-Za-z]*d[A-Za-z]*", word) for word in words))
+        if not draft:
+            return [Finding("gh", f"`gh {command}` publishes a release and its "
+                            "assets (a --draft release is allowed)" + _GH_ACTION)]
+    elif command in ("release upload", "release edit"):
+        return [Finding("gh", f"`gh {command}` publishes release content" + _GH_ACTION)]
+    elif command in ("gist create", "gist new", "gist edit"):
+        return [Finding("gh", f"`gh {command}` uploads files to a gist, which "
+                        "anyone with its link can read" + _GH_ACTION)]
+    elif positional[:1] == ["api"]:
+        present, method = _gh_flag(words, "--method")
+        if not present:
+            present, method = _gh_flag(words, "-X")
+            method = method or next((word[2:] for word in words
+                                     if word.startswith("-X") and len(word) > 2), "")
+        if method.upper() != "GET" and re.search(
+                r"\bvisibility\W{0,4}(?:public|internal)\b|\bprivate\W{0,4}false\b",
+                " ".join(words), re.IGNORECASE):
+            return [Finding("gh", "`gh api` request widens repository "
+                            "visibility" + _GH_ACTION)]
     return []
 
 
-def _scan_wrapper(name: str, args: list[str], depth: int) -> list[Finding]:
+def _scan_wrapper(name: str, args: list[str], ctx: _Context, posix: bool,
+                  depth: int) -> list[Finding]:
     found: list[Finding] = []
     for k, word in enumerate(args):
-        if _is_git_word(word) or _program(word) in _RUNNERS | _SHELLS:
-            found += _scan_words(args[k:], depth + 1)
+        if (_is_git_word(word)
+                or _program(word) in _RUNNERS | _SHELLS | {"gh"}):
+            found += _scan_words(args[k:], ctx, posix, depth + 1)
             if name in _JOINING:
                 joined = " ".join(_unquote_word(item) for item in args[k:])
-                found += _scan_text(joined, depth + 1)
+                found += _scan_text(joined, ctx, depth + 1)
             break
     if name in _SHELLS:
         for word in args:
             inner = _unquote_word(word)
             if inner != word or any(char.isspace() or char in _OPERATORS[True]
                                     for char in inner):
-                found += _scan_text(inner, depth + 1)
+                found += _scan_text(inner, ctx, depth + 1)
     return _relabel(found, f"`{name}`")
 
 
-def _scan_words(words: list[str], depth: int) -> list[Finding]:
+def _scan_words(words: list[str], ctx: _Context, posix: bool,
+                depth: int) -> list[Finding]:
     i = _command_start(words)
     if i >= len(words):
         return []
     if _is_git_word(words[i]):
-        return _scan_git(words[i + 1:])
+        return _scan_git(words[i + 1:], ctx, posix, depth)
     name = _program(words[i])
+    if name == "gh":
+        return _scan_gh(words[i + 1:])
     if name in _RUNNERS or name in _SHELLS:
-        return _scan_wrapper(name, words[i + 1:], depth)
+        return _scan_wrapper(name, words[i + 1:], ctx, posix, depth)
+    if name.startswith("git-"):
+        # Dashed form of a Git command (git-push, git-send-pack, git-lfs).
+        return _scan_git([name[4:], *words[i + 1:]], ctx, posix, depth,
+                         aliases=False)
+    if name.startswith(("$", "%")) and any(
+            _bare(word).lower() == "push" for word in words[i + 1:]):
+        return [Finding("dynamic", "a program named by a variable is run "
+                        "with a push argument")]
     return []
 
 
@@ -428,7 +646,7 @@ def _merge(passes: list[list[Finding]]) -> list[Finding]:
     return blocking + [Finding("push")] * pushes
 
 
-def _scan_text(text: str, depth: int = 0) -> list[Finding]:
+def _scan_text(text: str, ctx: _Context, depth: int = 0) -> list[Finding]:
     if depth > _MAX_DEPTH:
         return ([Finding("unparsed", "the command nests wrappers too deeply "
                          "to check and mentions git and push")]
@@ -450,13 +668,14 @@ def _scan_text(text: str, depth: int = 0) -> list[Finding]:
                     and PUSH_RE.search(text)):
                 found.append(Finding("wrapped", "a git push is piped into "
                                      f"`{_program(words[start])}`"))
-            found += _scan_words(words, depth)
+            found += _scan_words(words, ctx, posix, depth)
         if not posix:
             # "$(...)" and "`...`" still run inside double quotes.
             for token in tokens:
                 if token.startswith('"') and ("$(" in token or "`" in token):
-                    found += _relabel(_scan_text(_unquote_word(token), depth + 1),
-                                      "a command substitution")
+                    found += _relabel(
+                        _scan_text(_unquote_word(token), ctx, depth + 1),
+                        "a command substitution")
         passes.append(found)
     if not passes:
         return ([Finding("unparsed", "the command could not be parsed and "
@@ -465,9 +684,12 @@ def _scan_text(text: str, depth: int = 0) -> list[Finding]:
     return _merge(passes)
 
 
-def publication_findings(command: str) -> list[Finding]:
-    """Every push-like act this guard can see in one command line."""
-    return _scan_text(command)
+def publication_findings(command: str, cwd: str | None = None) -> list[Finding]:
+    """Every push-like or publishing act this guard can see in one line.
+
+    cwd is the tool's working directory, where Git aliases are looked up.
+    """
+    return _scan_text(command, _Context(command, cwd))
 
 
 def _direct_push_candidate(command: str) -> bool:
@@ -640,9 +862,12 @@ def dispatch(command: str, *, cwd: str | None = None) -> int:
               "the improvement loop.", file=sys.stderr)
         return 2
 
-    findings = publication_findings(command)
+    findings = publication_findings(command, cwd=cwd)
     if findings:
         refused = [finding for finding in findings if finding.kind != "push"]
+        if refused and refused[0].kind == "gh":
+            print(f"PUBLISH BLOCKED: {refused[0].detail}.", file=sys.stderr)
+            return 2
         if refused:
             print(f"PUSH BLOCKED: {refused[0].detail}; only one standalone "
                   "`git [-C repo] push <remote> ...` command is checked "
