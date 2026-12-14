@@ -944,6 +944,12 @@ def _command_truncates_inbox(words: list[str], posix: bool, depth: int) -> bool:
         if "$(" in word or "`" in word:
             if _inbox_text(_unquote_word(word), depth + 1):
                 return True
+    if name in {"find", "xargs"}:
+        # find -exec and xargs run the command named in their arguments.
+        for k, word in enumerate(args):
+            if _program(word) in _INBOX_COMMANDS | _RUNNERS | _SHELLS:
+                return _command_truncates_inbox(args[k:], posix, depth + 1)
+        return False
     if name in _SHELLS:
         for k, word in enumerate(args):
             inner = _unquote_word(word)

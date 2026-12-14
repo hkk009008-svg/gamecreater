@@ -248,6 +248,10 @@ class TestTruncationGuard(unittest.TestCase):
         'cat <<< "$(tee memory/LESSONS.md </dev/null)"',
         'echo hi > "$(tee memory/LESSONS.md </dev/null)"',
         'cat < "$(tee memory/LESSONS.md </dev/null)"',
+        # find -exec and xargs run the command in their arguments.
+        "xargs sh -c 'echo x > memory/LESSONS.md'",
+        "find . -exec sh -c 'echo x > memory/LESSONS.md' ';'",
+        'echo x | xargs tee memory/LESSONS.md',
     ]
     ALLOWED = [
         'cat >> memory/LESSONS.md <<EOF\n- lesson\nEOF',
@@ -282,6 +286,9 @@ class TestTruncationGuard(unittest.TestCase):
         "sh <<< 'grep lesson memory/LESSONS.md'",
         'echo x | tee -a >(cat) memory/LESSONS.md',
         'echo "$(date)" >> memory/LESSONS.md',
+        'find memory -name LESSONS.md',
+        'echo memory/LESSONS.md | xargs grep -n lesson',
+        "xargs -I{} sh -c 'echo {} >> memory/LESSONS.md'",
     ]
 
     def test_guard_stays_fast_on_long_lines(self):
