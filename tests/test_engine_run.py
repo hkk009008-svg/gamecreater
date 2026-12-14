@@ -370,6 +370,65 @@ class TestWatchdog(unittest.TestCase):
                              "grandchild is STILL WRITING after the kill -- "
                              "the process tree survived")
 
+    @unittest.skipIf(sys.platform == "win32", "POSIX process groups")
+    def test_group_that_ignores_sigterm_is_killed_after_the_grace(self):
+        """Terminate first, then kill: a run that ignores SIGTERM must
+        still be gone once kill_tree returns."""
+        code = ("import signal,time\n"
+                "signal.signal(signal.SIGTERM, signal.SIG_IGN)\n"
+                "print('ready', flush=True)\n"
+                "time.sleep(120)\n")
+        proc = subprocess.Popen([sys.executable, "-c", code],
+                                stdout=subprocess.PIPE, text=True,
+                                **er._new_session_kwargs())
+        self.addCleanup(proc.stdout.close)
+        self.assertEqual(proc.stdout.readline().strip(), "ready")
+        with patch.object(er, "KILL_GRACE_S", 0.3):
+            er.kill_tree(proc)
+        self.assertEqual(proc.returncode, -9)
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX process groups")
+    def test_process_outside_its_own_group_is_killed_alone(self):
+        """A process that shares the caller's group must never have its
+        group signalled: that group includes the caller."""
+        proc = subprocess.Popen([sys.executable, "-c",
+                                 "import time; time.sleep(120)"])
+        with patch.object(er.os, "killpg",
+                          side_effect=AssertionError("group signalled")):
+            er.kill_tree(proc)
+        self.assertIsNotNone(proc.returncode)
+
+    def test_only_posix_runs_start_in_their_own_session(self):
+        with patch.object(er.sys, "platform", "win32"):
+            self.assertEqual(er._new_session_kwargs(), {})
+        with patch.object(er.sys, "platform", "linux"):
+            self.assertEqual(er._new_session_kwargs(),
+                             {"start_new_session": True})
+
+    @unittest.skipIf(sys.platform == "win32", "POSIX process groups")
+    def test_interrupted_watchdog_takes_its_run_down(self):
+        """In its own session the run no longer receives the terminal's
+        Ctrl+C, so the watchdog has to stop it on the way out."""
+        with tempfile.TemporaryDirectory() as t:
+            log = Path(t) / "r.log"
+            seen = []
+
+            def interrupt(*_):
+                raise KeyboardInterrupt
+
+            real_popen = subprocess.Popen
+
+            def spy(*args, **kwargs):
+                seen.append(real_popen(*args, **kwargs))
+                return seen[-1]
+
+            with patch.object(er.subprocess, "Popen", side_effect=spy):
+                with self.assertRaises(KeyboardInterrupt):
+                    er.supervise([sys.executable, "-c",
+                                  "import time; time.sleep(120)"],
+                                 log, stall_s=60, wall_s=60, on_tick=interrupt)
+            self.assertIsNotNone(seen[0].returncode)
+
 
 class TestModeRouting(unittest.TestCase):
     def _run_headless(self, tmp: Path, *extra: str):

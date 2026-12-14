@@ -334,6 +334,295 @@ class TestDispatch(unittest.TestCase):
         self.assertEqual(rc, 0)
 
 
+class TestPushAnywhereInTheLine(unittest.TestCase):
+    """A push that is not the first command still reaches the guard.
+
+    Before 2026-12 `git add -A && git commit -m wip && git push origin main`
+    exited 0 without any preflight: only the first command was examined.
+    Every row runs the real dispatcher with a mocked preflight. "block"
+    means refused before the preflight, "preflight" means the visibility
+    check ran, "allow" means nothing push-like was seen.
+    """
+
+    CASES = (
+        # one standalone push in the accepted grammar reaches the preflight
+        ("git push origin main", "preflight"),
+        ('git -C "D:/My Repo" push origin main', "preflight"),
+        ('git "push" origin main', "preflight"),
+        ("git.exe push origin main", "preflight"),
+        ("C:\\Git\\cmd\\git.exe push origin main", "preflight"),
+        # pushes after operators, in subshells and blocks are refused
+        ("git add -A && git commit -m wip && git push origin main", "block"),
+        ("git status; git push origin main", "block"),
+        ("git status || git push origin main", "block"),
+        ("git status | git push origin main", "block"),
+        ("git status & git push origin main", "block"),
+        ("git commit -m wip\ngit push origin main", "block"),
+        ("git commit -m wip\r\ngit push origin main", "block"),
+        ("git push \\\n  origin main", "block"),
+        ("(git push origin main)", "block"),
+        ("(cd repo && git push origin main)", "block"),
+        ("echo $(git push origin main)", "block"),
+        ("echo `git push origin main`", "block"),
+        ("cd D:/repo && git push origin main", "block"),
+        ("ForEach-Object { git push origin main }", "block"),
+        ('& "C:/Program Files/Git/cmd/git.exe" push origin main', "block"),
+        ('git push origin main "$(git push upstream main)"', "block"),
+        # environment prefixes, runners and global options
+        ("GIT_TRACE=1 git push origin main", "block"),
+        ("env GIT_TRACE=1 git push origin main", "block"),
+        ("timeout 60 git push origin main", "block"),
+        ("nohup git push origin main", "block"),
+        ("git -C D:/repo -c k=v push origin main", "block"),
+        ("git --git-dir=D:/repo/.git push origin main", "block"),
+        ("git status && git -C D:/repo push origin main", "block"),
+        # shell wrappers
+        ('bash -c "git push origin main"', "block"),
+        ("sh -c 'git status; git push origin main'", "block"),
+        ("bash -lc 'git push origin main'", "block"),
+        ("cmd /c git push origin main", "block"),
+        ('cmd.exe /d /s /c "git fetch && git push origin main"', "block"),
+        ('powershell -Command "git push origin main"', "block"),
+        ("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "
+         "git push origin main", "block"),
+        ("pwsh -c 'git push origin main'", "block"),
+        ('echo "git push origin main" | bash', "block"),
+        # eval and trap run their arguments as shell code (2026-12 review)
+        ("eval 'git push origin main'", "block"),
+        ('eval "git push origin main"', "block"),
+        ("eval git push origin main", "block"),
+        ("command eval 'git push origin main'", "block"),
+        ("env eval 'git push origin main'", "block"),
+        ("builtin eval 'git push origin main'", "block"),
+        ("exec eval 'git push origin main'", "block"),
+        ("time eval 'git push origin main'", "block"),
+        ("trap 'git push origin main' EXIT", "block"),
+        ("eval 'git status'", "allow"),
+        # a script fed to a shell, eval or source by a pipe, here-string,
+        # redirection or process substitution (2026-12 review)
+        ("bash <<< 'git push origin main'", "block"),
+        ('sudo bash <<< "git push origin main"', "block"),
+        ('echo "git push origin main" | source /dev/stdin', "block"),
+        ('echo "git push origin main" | eval "$(cat)"', "block"),
+        ("source <(echo git push origin main)", "block"),
+        (". <(echo git push origin main)", "block"),
+        ("bash < notes.txt", "allow"),
+        ("source scripts/env.sh", "allow"),
+        # process and command substitutions keep the command around them
+        ("cat <(git push origin main)", "block"),
+        ("diff <(git push origin main) notes.txt", "block"),
+        ("echo x > >(git push origin main)", "block"),
+        ("git -C $(pwd) push origin main", "block"),
+        ("git -C `pwd` push origin main", "block"),
+        ("git push origin $(git branch --show-current)", "preflight"),
+        ("diff <(git show HEAD:a.txt) a.txt", "allow"),
+        ('git log "$(git merge-base main HEAD)..HEAD"', "allow"),
+        # unparseable lines that mention git and push fail closed
+        ("echo 'unbalanced git push", "block"),
+        # nothing push-like
+        ("git status", "allow"),
+        ("git log --grep push", "allow"),
+        ("git log --grep=push", "allow"),
+        ("git pushd-like-typo", "allow"),
+        ("git add push_notes.md docs/push-guide.md", "allow"),
+        ("cat push.txt", "allow"),
+        ("python scripts/push_helper.py", "allow"),
+        ("git stash push -m wip", "allow"),
+        ('git commit -m "ready to push"', "allow"),
+        ('git commit -m "fix: git push guard; document git push"', "allow"),
+        ("grep -rn 'git push' docs", "allow"),
+        ('echo "git push"', "allow"),
+        ("git fetch origin && git status", "allow"),
+        ("echo push; git status", "allow"),
+        ("echo 'unbalanced quote", "allow"),
+    )
+
+    def _run(self, command: str):
+        payload = json.dumps({"tool_name": "Bash",
+                              "tool_input": {"command": command}})
+        err = io.StringIO()
+        with patch.object(sys, "stdin", io.StringIO(payload)), \
+                redirect_stderr(err), \
+                patch.object(hook.preflight_push, "main",
+                             return_value=0) as preflight, \
+                patch.object(hook.check_editor_clear, "main", return_value=0):
+            rc = hook.main()
+        return rc, preflight.call_count, err.getvalue()
+
+    def test_table(self):
+        for command, expected in self.CASES:
+            with self.subTest(command=command):
+                rc, preflights, err = self._run(command)
+                if expected == "preflight":
+                    self.assertEqual((rc, preflights), (0, 1), err)
+                elif expected == "block":
+                    self.assertEqual((rc, preflights), (2, 0), err)
+                    self.assertIn("PUSH BLOCKED", err)
+                else:
+                    self.assertEqual((rc, preflights), (0, 0), err)
+
+    def test_the_reported_compound_line_is_refused_as_not_standalone(self):
+        rc, preflights, err = self._run(
+            "git add -A && git commit -m wip && git push origin main")
+        self.assertEqual((rc, preflights), (2, 0))
+        self.assertIn("standalone", err)
+
+    def test_wrapped_push_names_the_wrapper(self):
+        rc, _, err = self._run('bash -c "git push origin main"')
+        self.assertEqual(rc, 2)
+        self.assertIn("`bash`", err)
+
+
+class TestPublishingBeyondPlainPush(unittest.TestCase):
+    """Aliases, split quoting, publishing plumbing and gh publication.
+
+    These never reached the preflight before 2026-12. A configured alias is
+    resolved with `git config --get alias.<name>` in the tool's working
+    directory; the alias itself is never run.
+    """
+
+    CASES = (
+        # quote splitting and escapes are removed before matching
+        ('git pu""sh origin main', "block"),
+        ("g''it push origin main", "block"),
+        ("git p\\ush origin main", "block"),
+        ("git $(echo push) origin main", "block"),
+        ("$GIT push origin main", "block"),
+        # inline aliases are read by Git itself, so no repository is needed
+        ("git -c alias.x=push x origin main", "block"),
+        ("git -c 'alias.x=!git fetch && git push origin main' x", "block"),
+        ("git -c alias.x=status x", "allow"),
+        # plumbing and porcelain that publish without a named remote
+        ("git send-pack https://example.invalid/r.git main", "block"),
+        ("git http-push https://example.invalid/r.git main", "block"),
+        ("git subtree push --prefix sub origin main", "block"),
+        ("git lfs push origin main", "block"),
+        ("git svn dcommit", "block"),
+        ("git p4 submit", "block"),
+        ("git send-email out.patch", "block"),
+        ("git-push origin main", "block"),
+        ("git submodule foreach git push origin main", "block"),
+        ("git subtree split --prefix sub", "allow"),
+        ("git lfs pull", "allow"),
+        ("git submodule update --init", "allow"),
+        # gh commands that publish content or widen visibility
+        ("gh repo edit --visibility public "
+         "--accept-visibility-change-consequences", "gh"),
+        ("gh repo edit --visibility=internal", "gh"),
+        ("gh repo create game --public --source . --push", "gh"),
+        ("gh repo create game --private --source . --push", "gh"),
+        ("gh repo create game --internal", "gh"),
+        ("gh release create v1 dist/game.zip", "gh"),
+        ("gh release create v1 --draft=false", "gh"),
+        ("gh -R owner/game release create v1", "gh"),
+        ("gh release upload v1 dist/game.zip", "gh"),
+        ("gh release edit v1 --draft=false", "gh"),
+        ("gh gist create notes.md", "gh"),
+        ("gh gist edit 0123abcd --add notes.md", "gh"),
+        ("gh api -X PATCH repos/owner/game -f visibility=public", "gh"),
+        ("gh api repos/owner/game -F private=false", "gh"),
+        ("bash -c 'gh repo edit --visibility public'", "gh"),
+        ("gh repo edit --visibility private", "allow"),
+        ("gh repo edit --description game", "allow"),
+        ("gh repo create game --private", "allow"),
+        ("gh release create v1 --draft", "allow"),
+        ("gh release create v1 -d -n notes", "allow"),
+        ("gh release view v1", "allow"),
+        ("gh gist list", "allow"),
+        ("gh pr create --fill", "allow"),
+        ("gh api repos/owner/game", "allow"),
+        ("gh api -X GET search/repositories -f q=visibility:public", "allow"),
+    )
+
+    def setUp(self):
+        temporary = tempfile.TemporaryDirectory(prefix="guard alias ")
+        self.addCleanup(temporary.cleanup)
+        base = Path(temporary.name)
+        empty = base / "empty.gitconfig"
+        empty.write_text("", encoding="utf-8")
+        # Only this fixture's configuration: no user or system aliases.
+        environment = patch.dict("os.environ", {
+            "GIT_CONFIG_GLOBAL": str(empty), "GIT_CONFIG_NOSYSTEM": "1"})
+        environment.start()
+        self.addCleanup(environment.stop)
+        self.repo = base / "fixture repo"
+        subprocess.run(["git", "-c", "init.templateDir=", "init", "--quiet",
+                        str(self.repo)], check=True, capture_output=True)
+        for name, value in (("p", "push"), ("pp", "p"), ("sp", "stash push"),
+                            ("pub", "!git fetch && git push origin main"),
+                            ("st", "status")):
+            subprocess.run(["git", "-C", str(self.repo), "config",
+                            f"alias.{name}", value],
+                           check=True, capture_output=True)
+
+    def _dispatch(self, command, cwd=None):
+        err = io.StringIO()
+        with redirect_stderr(err), \
+                patch.object(hook.preflight_push, "main",
+                             return_value=0) as preflight, \
+                patch.object(hook.check_editor_clear, "main", return_value=0):
+            rc = hook.dispatch(command, cwd=cwd)
+        return rc, preflight.call_count, err.getvalue()
+
+    def test_table(self):
+        for command, expected in self.CASES:
+            with self.subTest(command=command):
+                rc, preflights, err = self._dispatch(command, cwd=str(self.repo))
+                if expected == "allow":
+                    self.assertEqual((rc, preflights), (0, 0), err)
+                else:
+                    self.assertEqual((rc, preflights), (2, 0), err)
+                    self.assertIn("PUBLISH BLOCKED" if expected == "gh"
+                                  else "PUSH BLOCKED", err)
+
+    def test_configured_aliases_are_resolved_in_the_tool_workdir(self):
+        for command in ("git p origin main", "git pp origin main",
+                        "git P origin main", "git pub",
+                        "git status && git p origin main"):
+            with self.subTest(command=command):
+                rc, preflights, err = self._dispatch(command, cwd=str(self.repo))
+                self.assertEqual((rc, preflights), (2, 0), err)
+                self.assertIn("alias", err)
+        for command in ("git sp -m wip", "git st", "git pushd-like-typo"):
+            with self.subTest(command=command):
+                self.assertEqual(self._dispatch(command, cwd=str(self.repo))[:2],
+                                 (0, 0))
+        # The same alias name outside that repository is not an alias.
+        outside = self.repo.parent
+        self.assertEqual(self._dispatch("git p origin main", cwd=str(outside))[:2],
+                         (0, 0))
+        rc, _, err = self._dispatch(f'git -C "{self.repo}" p origin main',
+                                    cwd=str(outside))
+        self.assertEqual(rc, 2, err)
+
+    def test_alias_lookup_receives_the_executor_workdir_from_the_payload(self):
+        payload = json.dumps({"tool_name": "exec_command", "tool_input": {
+            "cmd": "git p origin main", "workdir": str(self.repo)}})
+        err = io.StringIO()
+        with patch.object(sys, "stdin", io.StringIO(payload)), \
+                redirect_stderr(err), \
+                patch.object(hook.preflight_push, "main") as preflight:
+            rc = hook.main()
+        preflight.assert_not_called()
+        self.assertEqual(rc, 2, err.getvalue())
+        self.assertIn("git alias `p`", err.getvalue())
+
+    def test_unreadable_alias_configuration_fails_closed(self):
+        with patch.object(hook.subprocess, "run",
+                          side_effect=OSError("git missing")):
+            rc, preflights, err = self._dispatch("git p origin main")
+        self.assertEqual((rc, preflights), (2, 0))
+        self.assertIn("could not read", err)
+
+    def test_builtin_commands_never_spawn_an_alias_lookup(self):
+        with patch.object(hook.subprocess, "run",
+                          side_effect=AssertionError("lookup ran")):
+            for command in ("git status", "git stash push -m wip",
+                            "git log --grep push", "git commit -m push"):
+                with self.subTest(command=command):
+                    self.assertEqual(self._dispatch(command)[:2], (0, 0))
+
+
 class TestHookWiring(unittest.TestCase):
     def _command(self) -> str:
         settings = json.loads(

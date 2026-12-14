@@ -513,6 +513,68 @@ class TestCommittedTerms(unittest.TestCase):
         self.assertIsNotNone(aws_sts_pat.search(aws_sts))
         self.assertIsNotNone(gh_app_pat.search(gh_token))
 
+    # Every fake value below is assembled at run time so the source line
+    # itself never matches the pattern it tests.
+    COOKIE = "R" + "OBLOSECURITY"
+    WIN_USERS = "\\Users\\"
+
+    def _hits(self, text):
+        terms = (Path(sc.__file__).resolve().parent
+                 / "scrub_terms.txt").read_text(encoding="utf-8")
+        return [p.pattern for p in sc.load_terms([terms]) if p.search(text)]
+
+    def test_session_cookies_bearer_tokens_and_profile_paths_are_caught(self):
+        fake = "A1B2C3D4" * 8
+        banner = "_|" + "WARNING:-DO-NOT-SHARE-THIS.--Sharing-this|_"
+        caught = (
+            banner + fake,
+            "." + self.COOKIE + "=" + fake,
+            "cookies = {'." + self.COOKIE + "': '" + fake + "'}",
+            '{"name": ".' + self.COOKIE + '", "value": "' + fake + '"}',
+            "Authorization: " + "Bearer " + "eyJhbGciOiJIUzI1NiJ9.eyJzdWIiOjF9.x_Y-1",
+            "curl -H 'Authorization: " + "Bearer " + "a1b2c3d4e5f6a7b8c9d0e1f2'",
+            "C:" + self.WIN_USERS + "pat\\Documents\\game",
+            "C:" + self.WIN_USERS.replace("\\", "\\\\") + "pat.smith",
+            "D:" + "/Users/" + "Pat/game",
+            "/Users/" + "pat/Library",
+            "/mnt/c" + "/Users/" + "pat/game",
+            "/c" + "/Users/" + "pat/game",
+            "/home/" + "pat/.config",
+        )
+        for text in caught:
+            with self.subTest(text=text[:40]):
+                self.assertTrue(self._hits(text))
+
+    def test_placeholders_and_generic_paths_are_not_caught(self):
+        passed = (
+            "never paste your ." + self.COOKIE + " cookie",
+            self.COOKIE + " = os.environ['" + self.COOKIE + "']",
+            'headers = {"Authorization": f"Bearer {token}"}',
+            '"Bearer " + token', "Bearer $TOKEN", "Bearer <token>",
+            "Bearer YOUR_ACCESS_TOKEN_GOES_HERE",
+            "the bearer of the token",
+            "C:" + self.WIN_USERS + "Public\\Desktop",
+            "C:" + self.WIN_USERS + "<name>\\game",
+            "C:" + self.WIN_USERS + "%USERNAME%\\game",
+            "C:" + self.WIN_USERS + "you\\game",
+            "/Users/" + "Shared/game", "/Users/" + "you/game",
+            "GET /api/users/42", "/users/" + "profile",
+            "/home/" + "user/project", "/home/" + "runner/work/x",
+            "/home/" + "<you>/x", "/home/" + "$USER/x", "~/game",
+            "src/home/view.py",
+        )
+        for text in passed:
+            with self.subTest(text=text):
+                self.assertEqual(self._hits(text), [])
+
+    def test_new_patterns_are_linear_on_long_lines(self):
+        for line in ("Bearer " + "a" * 100_000, "/home/" + "a" * 100_000,
+                     "_|" * 50_000, "C:" + "\\" * 100_000,
+                     self.COOKIE + "=" * 12 + "a" * 39 + " " * 50_000):
+            t0 = time.perf_counter()
+            self._hits(line)
+            self.assertLess(time.perf_counter() - t0, 1.0)
+
 
 class TestPublishFlowDoc(unittest.TestCase):
     def test_documented_scrub_step_is_strict(self):

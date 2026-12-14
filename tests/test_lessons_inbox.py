@@ -15,6 +15,7 @@ from __future__ import annotations
 import subprocess
 import sys
 import tempfile
+import time
 import unittest
 from contextlib import redirect_stdout
 from io import StringIO
@@ -200,6 +201,57 @@ class TestTruncationGuard(unittest.TestCase):
         'Get-Content a.md | Out-File memory/LESSONS.md',
         'run | tee memory/LESSONS.md',
         'cmd 2> memory/LESSONS.md',
+        # Shapes the first regex missed (2026-12 review).
+        'echo x >| memory/LESSONS.md',
+        "echo x > ./memory/'LESSONS.md'",
+        'echo x > memory/LESSONS.m""d',
+        'echo x &> memory/LESSONS.md',
+        '{ echo x; } > memory/LESSONS.md',
+        'cp /dev/null memory/LESSONS.md',
+        'mv draft.md memory/LESSONS.md',
+        'copy /y nul memory\\LESSONS.md',
+        'Copy-Item draft.md -Destination memory/LESSONS.md',
+        'truncate -s 0 memory/LESSONS.md',
+        'dd if=/dev/null of=memory/LESSONS.md',
+        'Clear-Content memory/LESSONS.md',
+        'sc memory/LESSONS.md gone',
+        'New-Item memory/LESSONS.md -ItemType File -Force',
+        "[IO.File]::WriteAllText('memory/LESSONS.md', '')",
+        'x | Tee-Object -FilePath memory/LESSONS.md',
+        'bash -c "echo x > memory/LESSONS.md"',
+        'cmd /c "type nul > memory\\LESSONS.md"',
+        'sudo tee memory/LESSONS.md < draft.md',
+        'cat <<EOF | bash\necho x > memory/LESSONS.md\nEOF',
+        'echo x > "D:/Work Root/game/LESSONS.md"',
+        'Set-Content "D:/Work Root/game/LESSONS.md" gone',
+        # eval and trap run their arguments as shell code (2026-12 review).
+        "eval 'echo x > memory/LESSONS.md'",
+        'eval "tee memory/LESSONS.md </dev/null"',
+        "env eval 'echo x > memory/LESSONS.md'",
+        "trap 'echo x > memory/LESSONS.md' EXIT",
+        # An unquoted heredoc runs its substitutions whatever reads the body.
+        'cat <<EOF\n$(tee memory/LESSONS.md </dev/null)\nEOF',
+        'cat <<EOF\n`tee memory/LESSONS.md </dev/null`\nEOF',
+        'cat <<-EOF\n\tnote: $(echo x > memory/LESSONS.md) done\n\tEOF',
+        'cat >> notes.md <<EOF\n- $(date)\n- $(cat draft.md\n  > memory/LESSONS.md)\nEOF',
+        'cat <<EOF\nunclosed $(echo x > memory/LESSONS.md\nEOF',
+        # A script fed to a shell, eval or source (2026-12 review).
+        "echo 'echo x > memory/LESSONS.md' | bash",
+        "sh <<< 'echo x > memory/LESSONS.md'",
+        "source <(echo 'echo x > memory/LESSONS.md')",
+        'echo \'tee memory/LESSONS.md\' | eval "$(cat)"',
+        # Process and command substitutions (2026-12 review).
+        'cat <(tee memory/LESSONS.md </dev/null)',
+        'echo x > >(tee memory/LESSONS.md)',
+        'echo x | tee >(cat) memory/LESSONS.md',
+        'echo x | tee $(echo a) memory/LESSONS.md',
+        'cat <<< "$(tee memory/LESSONS.md </dev/null)"',
+        'echo hi > "$(tee memory/LESSONS.md </dev/null)"',
+        'cat < "$(tee memory/LESSONS.md </dev/null)"',
+        # find -exec and xargs run the command in their arguments.
+        "xargs sh -c 'echo x > memory/LESSONS.md'",
+        "find . -exec sh -c 'echo x > memory/LESSONS.md' ';'",
+        'echo x | xargs tee memory/LESSONS.md',
     ]
     ALLOWED = [
         'cat >> memory/LESSONS.md <<EOF\n- lesson\nEOF',
@@ -209,7 +261,41 @@ class TestTruncationGuard(unittest.TestCase):
         'echo fine > other/NOTES.md',
         'git log --oneline -- memory/LESSONS.md',
         'grep -n lesson memory/LESSONS.md',
+        # Appends, reads and mentions the first regex refused (2026-12).
+        'run | tee --append memory/LESSONS.md',
+        'run | tee -i -a memory/LESSONS.md',
+        'x | Tee-Object -Append -FilePath memory/LESSONS.md',
+        'git commit -m "guard ->LESSONS.md truncation"',
+        "git commit -m 'echo x > LESSONS.md was the bug'",
+        'Set-Content notes.md (Get-Content memory/LESSONS.md)',
+        'Set-Content notes.md "LESSONS.md is append-only"',
+        "cat >> memory/LESSONS.md <<'EOF'\n- run | tee LESSONS.md lost it\n"
+        "> echo x > LESSONS.md\nEOF",
+        'cp memory/LESSONS.md backup/LESSONS.md',
+        'echo x > memory/LESSONS.md.bak',
+        'New-Item memory/LESSONS.md -ItemType File',
+        'dd if=draft.md of=memory/LESSONS.md conv=notrunc oflag=append',
+        'echo x >> memory/LESSONS.md 2>&1',
+        'diff <(cat memory/LESSONS.md) other.md',
+        "eval 'echo x >> memory/LESSONS.md'",
+        # A quoted delimiter keeps the body literal; plain text is not run.
+        "cat <<'EOF'\n$(tee memory/LESSONS.md </dev/null)\nEOF",
+        'cat <<"EOF"\n`tee memory/LESSONS.md </dev/null`\nEOF',
+        'cat >> memory/LESSONS.md <<EOF\n- $(date) run | tee LESSONS.md\nEOF',
+        "echo 'echo x >> memory/LESSONS.md' | bash",
+        "sh <<< 'grep lesson memory/LESSONS.md'",
+        'echo x | tee -a >(cat) memory/LESSONS.md',
+        'echo "$(date)" >> memory/LESSONS.md',
+        'find memory -name LESSONS.md',
+        'echo memory/LESSONS.md | xargs grep -n lesson',
+        "xargs -I{} sh -c 'echo {} >> memory/LESSONS.md'",
     ]
+
+    def test_guard_stays_fast_on_long_lines(self):
+        line = "echo " + "a " * 20000 + "> notes.md && " + "b" * 40000
+        t0 = time.perf_counter()
+        self.assertEqual(hook.dispatch(line), 0)
+        self.assertLess(time.perf_counter() - t0, 2.0)
 
     def test_truncating_shapes_are_blocked(self):
         for cmd in self.BLOCKED:
