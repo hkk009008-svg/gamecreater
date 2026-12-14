@@ -270,9 +270,10 @@ _RUNNERS = {"env", "command", "builtin", "exec", "nohup", "time", "nice",
             "taskset", "unbuffer", "winpty", "call", "start", "start-process",
             "saps", "find", "watch"}
 # Shells whose arguments are a script (bash -c '...', cmd /c ..., pwsh -c ...).
+# eval and trap are shell builtins that run their arguments as shell code.
 _SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "mksh", "fish", "busybox",
            "git-bash", "wsl", "cmd", "powershell", "pwsh", "iex",
-           "invoke-expression"}
+           "invoke-expression", "eval", "trap"}
 # Wrappers that re-join their arguments into one command line.
 _JOINING = _SHELLS | {"start-process", "saps", "watch"}
 

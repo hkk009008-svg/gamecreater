@@ -224,6 +224,11 @@ class TestTruncationGuard(unittest.TestCase):
         'cat <<EOF | bash\necho x > memory/LESSONS.md\nEOF',
         'echo x > "D:/Work Root/game/LESSONS.md"',
         'Set-Content "D:/Work Root/game/LESSONS.md" gone',
+        # eval and trap run their arguments as shell code (2026-12 review).
+        "eval 'echo x > memory/LESSONS.md'",
+        'eval "tee memory/LESSONS.md </dev/null"',
+        "env eval 'echo x > memory/LESSONS.md'",
+        "trap 'echo x > memory/LESSONS.md' EXIT",
     ]
     ALLOWED = [
         'cat >> memory/LESSONS.md <<EOF\n- lesson\nEOF',
@@ -249,6 +254,7 @@ class TestTruncationGuard(unittest.TestCase):
         'dd if=draft.md of=memory/LESSONS.md conv=notrunc oflag=append',
         'echo x >> memory/LESSONS.md 2>&1',
         'diff <(cat memory/LESSONS.md) other.md',
+        "eval 'echo x >> memory/LESSONS.md'",
     ]
 
     def test_guard_stays_fast_on_long_lines(self):

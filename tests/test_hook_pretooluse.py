@@ -387,6 +387,17 @@ class TestPushAnywhereInTheLine(unittest.TestCase):
          "git push origin main", "block"),
         ("pwsh -c 'git push origin main'", "block"),
         ('echo "git push origin main" | bash', "block"),
+        # eval and trap run their arguments as shell code (2026-12 review)
+        ("eval 'git push origin main'", "block"),
+        ('eval "git push origin main"', "block"),
+        ("eval git push origin main", "block"),
+        ("command eval 'git push origin main'", "block"),
+        ("env eval 'git push origin main'", "block"),
+        ("builtin eval 'git push origin main'", "block"),
+        ("exec eval 'git push origin main'", "block"),
+        ("time eval 'git push origin main'", "block"),
+        ("trap 'git push origin main' EXIT", "block"),
+        ("eval 'git status'", "allow"),
         # unparseable lines that mention git and push fail closed
         ("echo 'unbalanced git push", "block"),
         # nothing push-like
