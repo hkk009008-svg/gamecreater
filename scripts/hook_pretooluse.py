@@ -355,7 +355,8 @@ def _segments(tokens: list[str], posix: bool) -> list[tuple[list[str], bool]]:
                 core = core.replace(redirect, "")
             if any(char in _SEPARATOR_CHARS for char in core):
                 flush("|" in core and "||" not in core)
-            skip_target = "<" in token or ">" in token
+            # <( and >( open a command, not a redirection target.
+            skip_target = ("<" in token or ">" in token) and "(" not in token
             continue
         if skip_target:
             skip_target = False
@@ -691,6 +692,17 @@ def _scan_text(text: str, ctx: _Context, depth: int = 0) -> list[Finding]:
     variants = [(True, joined), (False, text)]
     if joined != text:
         variants.append((False, joined))
+    # A $(...), `...`, <(...) or >(...) splits the tokens of the command
+    # around it, so that command is also read with each one replaced by a
+    # placeholder word (git -C $(pwd) push keeps its push), and the script
+    # inside each one is checked on its own.
+    nested: list[Finding] = []
+    flat = _substitutions(text)
+    if flat and flat[1]:
+        variants += [(True, _CONTINUATION_RE.sub(" ", flat[0])), (False, flat[0])]
+        for script in flat[1]:
+            nested += _relabel(_scan_text(script, ctx, depth + 1),
+                               "a command substitution")
     passes: list[list[Finding]] = []
     for posix, source in variants:
         tokens = _tokens(source, posix)
@@ -713,10 +725,10 @@ def _scan_text(text: str, ctx: _Context, depth: int = 0) -> list[Finding]:
                         "a command substitution")
         passes.append(found)
     if not passes:
-        return ([Finding("unparsed", "the command could not be parsed and "
-                         "mentions git and push")]
-                if _mentions_push(text) else [])
-    return _merge(passes)
+        return _merge([[Finding("unparsed", "the command could not be parsed "
+                                "and mentions git and push")]
+                       if _mentions_push(text) else [], nested])
+    return _merge([*passes, nested])
 
 
 def publication_findings(command: str, cwd: str | None = None) -> list[Finding]:
@@ -972,10 +984,11 @@ def _tokens_truncate_inbox(tokens: list[str], posix: bool, depth: int) -> bool:
                 if _command_truncates_inbox(words, posix, depth):
                     return True
                 words = []
-            if ">" in token or "<" in token:
+            if "(" in token:
+                target = None  # <( and >( open a command, not a target
+            elif ">" in token or "<" in token:
                 target = ("truncate" if ">" in token and ">>" not in token
-                          and "<" not in token and "(" not in token
-                          else "other")
+                          and "<" not in token else "other")
             continue
         if target:
             if target == "truncate" and _names_inbox(token):
@@ -1011,15 +1024,23 @@ def _inbox_text(text: str, depth: int) -> bool:
         return True
     stripped = _strip_heredocs(text)
     joined = _CONTINUATION_RE.sub(" ", stripped)
-    variants = [(True, joined), (False, stripped)]
+    variants = [(True, joined, True), (False, stripped, True)]
     if joined != stripped:
-        variants.append((False, joined))
+        variants.append((False, joined, True))
+    # As in _scan_text: the command around a substitution keeps its later
+    # arguments (tee $(...) LESSONS.md), and each script is checked alone.
+    flat = _substitutions(stripped)
+    if flat and flat[1]:
+        if any(_inbox_text(script, depth + 1) for script in flat[1]):
+            return True
+        variants += [(True, _CONTINUATION_RE.sub(" ", flat[0]), False),
+                     (False, flat[0], False)]
     parsed = False
-    for posix, source in variants:
+    for posix, source, original in variants:
         tokens = _tokens(source, posix)
         if tokens is None:
             continue
-        parsed = True
+        parsed = parsed or original
         if _tokens_truncate_inbox(tokens, posix, depth):
             return True
         # A shell, eval or source fed by a pipe, here-string, redirection or
@@ -1070,6 +1091,10 @@ def push_spec(command: str) -> tuple[str | None, str | None, str | None]:
         repo = normalize_dir(words[i + 1])
         if re.match(r"^[A-Za-z]:(?![\\/])", repo):
             return None, None, "drive-relative git -C paths are unsupported"
+        if "$" in repo or "`" in repo:
+            return None, None, (
+                "a git -C path computed by the shell is unsupported; the "
+                "preflight could check a different repository")
         i += 2
     if i >= len(words) or words[i].lower() != "push":
         return None, None, (

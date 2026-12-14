@@ -240,6 +240,14 @@ class TestTruncationGuard(unittest.TestCase):
         "sh <<< 'echo x > memory/LESSONS.md'",
         "source <(echo 'echo x > memory/LESSONS.md')",
         'echo \'tee memory/LESSONS.md\' | eval "$(cat)"',
+        # Process and command substitutions (2026-12 review).
+        'cat <(tee memory/LESSONS.md </dev/null)',
+        'echo x > >(tee memory/LESSONS.md)',
+        'echo x | tee >(cat) memory/LESSONS.md',
+        'echo x | tee $(echo a) memory/LESSONS.md',
+        'cat <<< "$(tee memory/LESSONS.md </dev/null)"',
+        'echo hi > "$(tee memory/LESSONS.md </dev/null)"',
+        'cat < "$(tee memory/LESSONS.md </dev/null)"',
     ]
     ALLOWED = [
         'cat >> memory/LESSONS.md <<EOF\n- lesson\nEOF',
@@ -272,6 +280,8 @@ class TestTruncationGuard(unittest.TestCase):
         'cat >> memory/LESSONS.md <<EOF\n- $(date) run | tee LESSONS.md\nEOF',
         "echo 'echo x >> memory/LESSONS.md' | bash",
         "sh <<< 'grep lesson memory/LESSONS.md'",
+        'echo x | tee -a >(cat) memory/LESSONS.md',
+        'echo "$(date)" >> memory/LESSONS.md',
     ]
 
     def test_guard_stays_fast_on_long_lines(self):

@@ -408,6 +408,15 @@ class TestPushAnywhereInTheLine(unittest.TestCase):
         (". <(echo git push origin main)", "block"),
         ("bash < notes.txt", "allow"),
         ("source scripts/env.sh", "allow"),
+        # process and command substitutions keep the command around them
+        ("cat <(git push origin main)", "block"),
+        ("diff <(git push origin main) notes.txt", "block"),
+        ("echo x > >(git push origin main)", "block"),
+        ("git -C $(pwd) push origin main", "block"),
+        ("git -C `pwd` push origin main", "block"),
+        ("git push origin $(git branch --show-current)", "preflight"),
+        ("diff <(git show HEAD:a.txt) a.txt", "allow"),
+        ('git log "$(git merge-base main HEAD)..HEAD"', "allow"),
         # unparseable lines that mention git and push fail closed
         ("echo 'unbalanced git push", "block"),
         # nothing push-like
