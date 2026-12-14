@@ -235,6 +235,11 @@ class TestTruncationGuard(unittest.TestCase):
         'cat <<-EOF\n\tnote: $(echo x > memory/LESSONS.md) done\n\tEOF',
         'cat >> notes.md <<EOF\n- $(date)\n- $(cat draft.md\n  > memory/LESSONS.md)\nEOF',
         'cat <<EOF\nunclosed $(echo x > memory/LESSONS.md\nEOF',
+        # A script fed to a shell, eval or source (2026-12 review).
+        "echo 'echo x > memory/LESSONS.md' | bash",
+        "sh <<< 'echo x > memory/LESSONS.md'",
+        "source <(echo 'echo x > memory/LESSONS.md')",
+        'echo \'tee memory/LESSONS.md\' | eval "$(cat)"',
     ]
     ALLOWED = [
         'cat >> memory/LESSONS.md <<EOF\n- lesson\nEOF',
@@ -265,6 +270,8 @@ class TestTruncationGuard(unittest.TestCase):
         "cat <<'EOF'\n$(tee memory/LESSONS.md </dev/null)\nEOF",
         'cat <<"EOF"\n`tee memory/LESSONS.md </dev/null`\nEOF',
         'cat >> memory/LESSONS.md <<EOF\n- $(date) run | tee LESSONS.md\nEOF',
+        "echo 'echo x >> memory/LESSONS.md' | bash",
+        "sh <<< 'grep lesson memory/LESSONS.md'",
     ]
 
     def test_guard_stays_fast_on_long_lines(self):

@@ -398,6 +398,16 @@ class TestPushAnywhereInTheLine(unittest.TestCase):
         ("time eval 'git push origin main'", "block"),
         ("trap 'git push origin main' EXIT", "block"),
         ("eval 'git status'", "allow"),
+        # a script fed to a shell, eval or source by a pipe, here-string,
+        # redirection or process substitution (2026-12 review)
+        ("bash <<< 'git push origin main'", "block"),
+        ('sudo bash <<< "git push origin main"', "block"),
+        ('echo "git push origin main" | source /dev/stdin', "block"),
+        ('echo "git push origin main" | eval "$(cat)"', "block"),
+        ("source <(echo git push origin main)", "block"),
+        (". <(echo git push origin main)", "block"),
+        ("bash < notes.txt", "allow"),
+        ("source scripts/env.sh", "allow"),
         # unparseable lines that mention git and push fail closed
         ("echo 'unbalanced git push", "block"),
         # nothing push-like

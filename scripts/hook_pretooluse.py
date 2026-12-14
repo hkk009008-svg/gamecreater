@@ -331,7 +331,8 @@ def _is_operator(token: str, posix: bool) -> bool:
 
 
 def _segments(tokens: list[str], posix: bool) -> list[tuple[list[str], bool]]:
-    """Split tokens into simple commands: (words, fed_by_a_pipe).
+    """Split tokens into simple commands: (words, fed), where fed means the
+    command reads a pipe, an input redirection or a process substitution.
 
     Redirection operators keep the command going and drop their target word.
     """
@@ -347,6 +348,8 @@ def _segments(tokens: list[str], posix: bool) -> list[tuple[list[str], bool]]:
 
     for token in tokens:
         if _is_operator(token, posix):
+            if "<" in token:
+                piped = True  # <, <<, <<< and <( feed the command's input
             core = token
             for redirect in (">&", "&>", ">|"):
                 core = core.replace(redirect, "")
@@ -380,6 +383,23 @@ def _command_start(words: list[str]) -> int:
                               or _ASSIGNMENT_RE.match(words[i])):
         i += 1
     return i
+
+
+# Programs that run a script they read: shells, eval, and source or `.`.
+_SCRIPT_READERS = _SHELLS | {"source", "."}
+
+
+def _script_reader(words: list[str]) -> str | None:
+    """The script-reading program a simple command runs, behind runners."""
+    for word in words[_command_start(words):]:
+        name = _program(word)
+        if name in _SCRIPT_READERS:
+            return name
+        if not (name in _RUNNERS or _bare(word).startswith("-")
+                or _ASSIGNMENT_RE.match(word)
+                or re.fullmatch(r"[0-9.]+[smhd]?", _bare(word))):
+            return None
+    return None
 
 
 class _Context:
@@ -677,13 +697,12 @@ def _scan_text(text: str, ctx: _Context, depth: int = 0) -> list[Finding]:
         if tokens is None:
             continue
         found: list[Finding] = []
-        for words, piped in _segments(tokens, posix):
-            start = _command_start(words)
-            if (piped and start < len(words)
-                    and _program(words[start]) in _SHELLS
-                    and PUSH_RE.search(text)):
-                found.append(Finding("wrapped", "a git push is piped into "
-                                     f"`{_program(words[start])}`"))
+        for words, fed in _segments(tokens, posix):
+            reader = _script_reader(words)
+            if fed and reader and PUSH_RE.search(text):
+                # A pipe, here-string, redirection or <(...) is its script.
+                found.append(Finding("wrapped", "a git push is fed as a "
+                                     f"script to `{reader}`"))
             found += _scan_words(words, ctx, posix, depth)
         if not posix:
             # "$(...)" and "`...`" still run inside double quotes.
@@ -1002,6 +1021,12 @@ def _inbox_text(text: str, depth: int) -> bool:
             continue
         parsed = True
         if _tokens_truncate_inbox(tokens, posix, depth):
+            return True
+        # A shell, eval or source fed by a pipe, here-string, redirection or
+        # <(...) runs text this guard only sees as data: match it as text.
+        if INBOX_TRUNCATE_RE.search(source) and any(
+                fed and _script_reader(words)
+                for words, fed in _segments(tokens, posix)):
             return True
     # Unparseable: fall back to the plain pattern (fail closed).
     return not parsed and bool(INBOX_TRUNCATE_RE.search(text))
