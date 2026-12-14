@@ -158,6 +158,31 @@ class TestOrdinaryMcpStillAllowed(unittest.TestCase):
         for name in ("mcp__x__pushdown_automaton", "mcp__x__republished"):
             self.assertEqual(run(payload(name))[0], 0, name)
 
+    def test_other_naming_styles_name_the_same_reserved_acts(self):
+        # Before 2026-12 only snake_case words matched, so gitPush,
+        # git-push or SetVisibility reached the server unchecked.
+        for name in ("mcp__gh__git-push", "mcp__gh__gitPush",
+                     "mcp__github__pushFiles", "mcp__x__publish-release",
+                     "mcp__x__PublishRelease", "mcp__x__setVisibility",
+                     "mcp__x__make-public", "mcp__x__deleteRepo",
+                     "mcp__x__mergePullRequest", "mcp__x__repo.push",
+                     "mcp__x__GitHubPush"):
+            with self.subTest(name=name):
+                rc, err = run(payload(name))
+                self.assertEqual(rc, 2, err)
+                self.assertIn(name, err)
+
+    def test_other_naming_styles_keep_word_boundaries(self):
+        for name in ("mcp__x__pushdownAutomaton", "mcp__x__getPublishedList",
+                     "mcp__x__Pushover", "mcp__x__mergeable-check",
+                     "mcp__x__publisher", "mcp__x__mergedPrs",
+                     "mcp__x__setVisible",
+                     # Server names keep the original matching.
+                     "mcp__publish-server__list", "mcp__pushGateway__status"):
+            with self.subTest(name=name):
+                rc, err = run(payload(name))
+                self.assertEqual(rc, 0, err)
+
 
 class TestShellRulesStillWork(unittest.TestCase):
     """The MCP rule must not have displaced the two original rules."""

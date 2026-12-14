@@ -170,6 +170,20 @@ def tool_of(payload: str) -> str:
 MCP_RESERVED_RE = re.compile(
     r"(?:^|_)(?:push|publish|merge|make_public|set_visibility|delete_repo)"
     r"(?:_|$)", re.IGNORECASE)
+_CASE_BOUNDARY_RE = re.compile(r"(?<=[a-z0-9])(?=[A-Z])|(?<=[A-Z])(?=[A-Z][a-z])")
+
+
+def mcp_reserved(tool_name: str) -> bool:
+    """MCP_RESERVED_RE over the name as written, and over its tool part
+    rewritten to snake_case, so camelCase (pushFiles), PascalCase
+    (SetVisibility), kebab-case (git-push) and dotted names meet the same
+    whole-word rule. The server part keeps the original matching."""
+    if MCP_RESERVED_RE.search(tool_name):
+        return True
+    parts = tool_name.split("__", 2)
+    tool = parts[2] if len(parts) == 3 else tool_name
+    snake = re.sub(r"[-./\s]+", "_", _CASE_BOUNDARY_RE.sub("_", tool))
+    return bool(MCP_RESERVED_RE.search(snake))
 
 
 def _unquote(word: str) -> str:
@@ -1034,7 +1048,7 @@ def dispatch_tool(tool_name: str) -> int:
     """Rules that key on the tool NAME rather than a shell string."""
     if not tool_name.startswith("mcp__"):
         return 0
-    if MCP_RESERVED_RE.search(tool_name):
+    if mcp_reserved(tool_name):
         print(f"MCP BLOCKED: '{tool_name}' names an act AGENTS.md reserves "
               f"to the user (repository push, merge, publication, visibility, "
               f"or deletion). "
