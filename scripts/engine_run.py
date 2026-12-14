@@ -37,6 +37,7 @@ import hashlib
 import json
 import os
 import re
+import signal
 import socket
 import struct
 import subprocess
@@ -704,15 +705,57 @@ def parse_data_validation_log(text: str) -> dict:
 
 # --- the watchdog --------------------------------------------------------
 
+KILL_GRACE_S = 5.0
+
+
+def _new_session_kwargs() -> dict[str, bool]:
+    """POSIX: start the run as its own session and process group, so
+    kill_tree can signal every descendant at once. Windows keeps the
+    default and relies on taskkill /T."""
+    return {} if sys.platform == "win32" else {"start_new_session": True}
+
+
+def _kill_group(proc: subprocess.Popen) -> bool:
+    """POSIX: SIGTERM the run's process group, give it KILL_GRACE_S to
+    exit, then SIGKILL whatever is left. False when proc does not lead
+    its own group, so the caller falls back to killing the one process."""
+    try:
+        # An unreaped leader (even a zombie) still answers; once reaped
+        # its pid could belong to someone else, so never signal it then.
+        if proc.returncode is not None or os.getpgid(proc.pid) != proc.pid:
+            return False
+    except OSError:
+        return False
+    try:
+        os.killpg(proc.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        return True  # nothing left in the group
+    except OSError:
+        return False
+    try:
+        proc.wait(timeout=KILL_GRACE_S)
+    except subprocess.TimeoutExpired:
+        pass
+    # Straight after the leader is reaped: a group that still has members
+    # keeps its id reserved, and an empty one answers ProcessLookupError.
+    try:
+        os.killpg(proc.pid, signal.SIGKILL)
+    except OSError:
+        pass
+    return True
+
+
 def kill_tree(proc: subprocess.Popen) -> None:
     """Kill the process AND its children. UnrealEditor-Cmd spawns
     ShaderCompileWorkers; killing only the parent leaves orphans that then
     trip check_editor_clear on the next launch, which reads as a phantom
-    'editor already running'."""
+    'editor already running'. Windows: taskkill /T. POSIX: the run was
+    started in its own process group (supervise), which is terminated
+    and then killed as a whole."""
     if sys.platform == "win32":
         subprocess.run(["taskkill", "/T", "/F", "/PID", str(proc.pid)],
                        capture_output=True, timeout=60)
-    else:
+    elif not _kill_group(proc):
         proc.kill()
     try:
         proc.wait(timeout=30)
@@ -731,8 +774,22 @@ def supervise(cmd: list[str], log: Path, *, stall_s: int, wall_s: int,
     'stall' | 'timeout' | None.
     """
     start = time.monotonic()
+    session = _new_session_kwargs()
     proc = subprocess.Popen(cmd, stdout=subprocess.DEVNULL,
-                            stderr=subprocess.DEVNULL, env=env)
+                            stderr=subprocess.DEVNULL, env=env, **session)
+    try:
+        return _watch(proc, log, start, stall_s=stall_s, wall_s=wall_s,
+                      on_tick=on_tick)
+    except BaseException:
+        # In its own session the run no longer shares the terminal's
+        # Ctrl+C, so an interrupted or crashed watchdog takes it down.
+        if session and proc.poll() is None:
+            kill_tree(proc)
+        raise
+
+
+def _watch(proc: subprocess.Popen, log: Path, start: float, *, stall_s: int,
+           wall_s: int, on_tick) -> tuple[int | None, str | None, float]:
     last_size, last_growth = -1, start
     killed: str | None = None
 
