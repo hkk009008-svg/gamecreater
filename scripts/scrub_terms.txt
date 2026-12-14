@@ -15,3 +15,15 @@ re:AKIA[0-9A-Z]{16}
 re:ASIA[0-9A-Z]{16}
 re:AIzaSy[A-Za-z0-9_-]{33}
 re:api[_-]?key\s*[:=]\s*['"][^'"]+
+# Roblox session cookie: every issued value opens with the warning banner
+# matched first; the second line catches a value stored without it.
+re:_\|WARNING:-DO-NOT-SHARE-THIS
+re:ROBLOSECURITY\W{1,12}(?:value\W{1,6})?[A-Za-z0-9_|:.+/=-]{40,}
+# HTTP bearer token: needs a digit, so placeholders and code that builds
+# the header from a variable do not trip it.
+re:\bBearer\s+(?=[A-Za-z0-9._~+/-]*[0-9])[A-Za-z0-9._~+/-]{20,}
+# Profile paths carry a person's account name. Generic and placeholder
+# names are skipped; macOS /Users is case-sensitive so web routes pass.
+re:\b[A-Za-z]:[\\/]+Users[\\/]+(?!(?:user|users|username|you|yourname|your-name|your_name|name|me|someone|example|public|default|all|shared|guest|admin|runner|runneradmin|vssadministrator|ubuntu|vscode|codespace|node|app|dev|test|jovyan|linuxbrew)(?![\w.-]))[A-Za-z0-9][\w.-]+
+re:(?<![\w.~-])(?:/mnt/[a-z]|/[a-z])?(?-i:/Users/)(?!(?:user|users|username|you|yourname|your-name|your_name|name|me|someone|example|public|default|shared|guest|admin|runner|ubuntu|vscode|codespace|node|app|dev|test|jovyan|linuxbrew)(?![\w.-]))[A-Za-z0-9][\w.-]+
+re:(?<![\w.~-])(?-i:/home/)(?!(?:user|users|username|you|yourname|your-name|your_name|name|me|someone|example|public|default|shared|guest|admin|runner|ubuntu|vscode|codespace|node|app|dev|test|jovyan|linuxbrew)(?![\w.-]))[A-Za-z0-9][\w.-]+
