@@ -334,6 +334,115 @@ class TestDispatch(unittest.TestCase):
         self.assertEqual(rc, 0)
 
 
+class TestPushAnywhereInTheLine(unittest.TestCase):
+    """A push that is not the first command still reaches the guard.
+
+    Before 2026-12 `git add -A && git commit -m wip && git push origin main`
+    exited 0 without any preflight: only the first command was examined.
+    Every row runs the real dispatcher with a mocked preflight. "block"
+    means refused before the preflight, "preflight" means the visibility
+    check ran, "allow" means nothing push-like was seen.
+    """
+
+    CASES = (
+        # one standalone push in the accepted grammar reaches the preflight
+        ("git push origin main", "preflight"),
+        ('git -C "D:/My Repo" push origin main', "preflight"),
+        ('git "push" origin main', "preflight"),
+        ("git.exe push origin main", "preflight"),
+        ("C:\\Git\\cmd\\git.exe push origin main", "preflight"),
+        # pushes after operators, in subshells and blocks are refused
+        ("git add -A && git commit -m wip && git push origin main", "block"),
+        ("git status; git push origin main", "block"),
+        ("git status || git push origin main", "block"),
+        ("git status | git push origin main", "block"),
+        ("git status & git push origin main", "block"),
+        ("git commit -m wip\ngit push origin main", "block"),
+        ("git commit -m wip\r\ngit push origin main", "block"),
+        ("git push \\\n  origin main", "block"),
+        ("(git push origin main)", "block"),
+        ("(cd repo && git push origin main)", "block"),
+        ("echo $(git push origin main)", "block"),
+        ("echo `git push origin main`", "block"),
+        ("cd D:/repo && git push origin main", "block"),
+        ("ForEach-Object { git push origin main }", "block"),
+        ('& "C:/Program Files/Git/cmd/git.exe" push origin main', "block"),
+        ('git push origin main "$(git push upstream main)"', "block"),
+        # environment prefixes, runners and global options
+        ("GIT_TRACE=1 git push origin main", "block"),
+        ("env GIT_TRACE=1 git push origin main", "block"),
+        ("timeout 60 git push origin main", "block"),
+        ("nohup git push origin main", "block"),
+        ("git -C D:/repo -c k=v push origin main", "block"),
+        ("git --git-dir=D:/repo/.git push origin main", "block"),
+        ("git status && git -C D:/repo push origin main", "block"),
+        # shell wrappers
+        ('bash -c "git push origin main"', "block"),
+        ("sh -c 'git status; git push origin main'", "block"),
+        ("bash -lc 'git push origin main'", "block"),
+        ("cmd /c git push origin main", "block"),
+        ('cmd.exe /d /s /c "git fetch && git push origin main"', "block"),
+        ('powershell -Command "git push origin main"', "block"),
+        ("powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "
+         "git push origin main", "block"),
+        ("pwsh -c 'git push origin main'", "block"),
+        ('echo "git push origin main" | bash', "block"),
+        # unparseable lines that mention git and push fail closed
+        ("echo 'unbalanced git push", "block"),
+        # nothing push-like
+        ("git status", "allow"),
+        ("git log --grep push", "allow"),
+        ("git log --grep=push", "allow"),
+        ("git pushd-like-typo", "allow"),
+        ("git add push_notes.md docs/push-guide.md", "allow"),
+        ("cat push.txt", "allow"),
+        ("python scripts/push_helper.py", "allow"),
+        ("git stash push -m wip", "allow"),
+        ('git commit -m "ready to push"', "allow"),
+        ('git commit -m "fix: git push guard; document git push"', "allow"),
+        ("grep -rn 'git push' docs", "allow"),
+        ('echo "git push"', "allow"),
+        ("git fetch origin && git status", "allow"),
+        ("echo push; git status", "allow"),
+        ("echo 'unbalanced quote", "allow"),
+    )
+
+    def _run(self, command: str):
+        payload = json.dumps({"tool_name": "Bash",
+                              "tool_input": {"command": command}})
+        err = io.StringIO()
+        with patch.object(sys, "stdin", io.StringIO(payload)), \
+                redirect_stderr(err), \
+                patch.object(hook.preflight_push, "main",
+                             return_value=0) as preflight, \
+                patch.object(hook.check_editor_clear, "main", return_value=0):
+            rc = hook.main()
+        return rc, preflight.call_count, err.getvalue()
+
+    def test_table(self):
+        for command, expected in self.CASES:
+            with self.subTest(command=command):
+                rc, preflights, err = self._run(command)
+                if expected == "preflight":
+                    self.assertEqual((rc, preflights), (0, 1), err)
+                elif expected == "block":
+                    self.assertEqual((rc, preflights), (2, 0), err)
+                    self.assertIn("PUSH BLOCKED", err)
+                else:
+                    self.assertEqual((rc, preflights), (0, 0), err)
+
+    def test_the_reported_compound_line_is_refused_as_not_standalone(self):
+        rc, preflights, err = self._run(
+            "git add -A && git commit -m wip && git push origin main")
+        self.assertEqual((rc, preflights), (2, 0))
+        self.assertIn("standalone", err)
+
+    def test_wrapped_push_names_the_wrapper(self):
+        rc, _, err = self._run('bash -c "git push origin main"')
+        self.assertEqual(rc, 2)
+        self.assertIn("`bash`", err)
+
+
 class TestHookWiring(unittest.TestCase):
     def _command(self) -> str:
         settings = json.loads(

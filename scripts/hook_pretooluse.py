@@ -2,8 +2,11 @@
 
 Reads the hook JSON from stdin ({tool_name, tool_input:{command}}), and:
 
-- for one standalone `git push <named-remote>` command: resolves that remote's
-  push URL and verifies the actual destination is PRIVATE or granted;
+- finds a git push anywhere in the command line (after operators, in
+  subshells, behind runners and inside shell wrappers); only one standalone
+  `git [-C repo] push <named-remote>` command is accepted, and for it the
+  remote's push URL is resolved and the destination verified PRIVATE or
+  granted. Any other line containing a push is refused;
 - for a headless engine launch (UnrealEditor on the command line): runs
   the editor-clear check;
 - refuses shell truncation of either append-only lessons inbox;
@@ -224,30 +227,252 @@ def _is_git_program(word: str) -> bool:
     return name in {"git", "git.exe"}
 
 
-def _direct_push_candidate(command: str) -> bool:
-    """Recognize a direct push even when unsafe Git globals precede it."""
+# --- publication detection --------------------------------------------------
+# A push that was not the first command of the line skipped the preflight
+# (`git add -A && git commit -m wip && git push origin main` exited 0).
+# Detection is deliberately broader than the accepted grammar: every simple
+# command of the line is examined -- after &&, ||, ;, |, &, newlines, inside
+# ( ), $( ), backticks and { } blocks, behind runners such as env, timeout or
+# sudo, and inside bash -c / cmd /c / powershell -Command scripts. Any push
+# found sends the WHOLE line to push_spec, whose standalone grammar decides.
+# The line is tokenized twice: POSIX rules (quotes and backslash escapes
+# removed) and Windows rules (backslashes kept, quotes stripped only for
+# matching); a push either pass sees counts. A line neither pass can tokenize
+# that mentions git and push counts as a push (fail closed). This is not a
+# shell evaluator: variables, scripts and hooks stay outside what it can see.
+
+_OPERATORS = {True: "();<>|&\n`", False: "();<>|&\n"}
+_SEPARATOR_CHARS = set(";\n()`&|")
+_CONTINUATION_RE = re.compile(r"[\\`^]\r?\n")
+_ASSIGNMENT_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SEGMENT_KEYWORDS = {"if", "then", "else", "elif", "elseif", "while", "until",
+                     "do", "!", "try", "finally"}
+_MAX_DEPTH = 6
+# Programs that run the command given in their arguments.
+_RUNNERS = {"env", "command", "builtin", "exec", "nohup", "time", "nice",
+            "timeout", "sudo", "doas", "xargs", "stdbuf", "setsid", "ionice",
+            "taskset", "unbuffer", "winpty", "call", "start", "start-process",
+            "saps", "find", "watch"}
+# Shells whose arguments are a script (bash -c '...', cmd /c ..., pwsh -c ...).
+_SHELLS = {"bash", "sh", "zsh", "dash", "ksh", "mksh", "fish", "busybox",
+           "git-bash", "wsl", "cmd", "powershell", "pwsh", "iex",
+           "invoke-expression"}
+# Wrappers that re-join their arguments into one command line.
+_JOINING = _SHELLS | {"start-process", "saps", "watch"}
+
+
+class Finding(tuple):
+    """(kind, detail). kind "push" is one direct `git ... push`; any other
+    kind is blocked outright with detail as the reason."""
+
+    def __new__(cls, kind: str, detail: str = ""):
+        return super().__new__(cls, (kind, detail))
+
+    kind = property(lambda self: self[0])
+    detail = property(lambda self: self[1])
+
+
+def _bare(word: str) -> str:
+    """A word as matched: quotes, PowerShell backticks and cmd carets
+    removed (they only split or escape characters), braces trimmed."""
+    return re.sub(r"[\"'`^]", "", word).strip().strip("{}")
+
+
+def _program(word: str) -> str:
+    name = re.split(r"[\\/]", _bare(word))[-1].lower()
+    return name[:-4] if name.endswith(".exe") else name
+
+
+def _is_git_word(word: str) -> bool:
+    # A POSIX escape inside the name (g\it) only survives the Windows pass.
+    return (_program(word) == "git"
+            or _bare(word).replace("\\", "").lower() in {"git", "git.exe"})
+
+
+def _unquote_word(word: str) -> str:
+    return _unquote(word.strip())
+
+
+def _mentions_push(text: str) -> bool:
+    lowered = text.lower()
+    return "git" in lowered and "push" in lowered
+
+
+def _tokens(text: str, posix: bool) -> list[str] | None:
+    lexer = shlex.shlex(text, posix=posix, punctuation_chars=_OPERATORS[posix])
+    lexer.whitespace = " \t\r"
+    lexer.whitespace_split = True
+    lexer.commenters = ""
     try:
-        words = _shell_words(command)
+        return list(lexer)
     except ValueError:
-        return bool(PUSH_RE.search(command))
-    if not words or not _is_git_program(words[0]):
-        return bool(PUSH_RE.search(command))
-    i = 1
-    while i < len(words):
-        word = words[i]
-        if word.lower() == "push":
-            return True
+        return None
+
+
+def _is_operator(token: str, posix: bool) -> bool:
+    return bool(token) and all(char in _OPERATORS[posix] for char in token)
+
+
+def _segments(tokens: list[str], posix: bool) -> list[tuple[list[str], bool]]:
+    """Split tokens into simple commands: (words, fed_by_a_pipe).
+
+    Redirection operators keep the command going and drop their target word.
+    """
+    segments: list[tuple[list[str], bool]] = []
+    words: list[str] = []
+    piped = skip_target = False
+
+    def flush(next_piped: bool = False) -> None:
+        nonlocal words, piped
+        if words:
+            segments.append((words, piped))
+        words, piped = [], next_piped
+
+    for token in tokens:
+        if _is_operator(token, posix):
+            core = token
+            for redirect in (">&", "&>", ">|"):
+                core = core.replace(redirect, "")
+            if any(char in _SEPARATOR_CHARS for char in core):
+                flush("|" in core and "||" not in core)
+            skip_target = "<" in token or ">" in token
+            continue
+        if skip_target:
+            skip_target = False
+            continue
+        if token in ("{", "}"):
+            flush()
+            continue
+        if token.startswith("{"):
+            flush()
+            token = token[1:]
+        closes = token.endswith("}") and "{" not in token
+        if closes:
+            token = token[:-1]
+        if token:
+            words.append(token)
+        if closes:
+            flush()
+    flush()
+    return segments
+
+
+def _command_start(words: list[str]) -> int:
+    i = 0
+    while i < len(words) and (_bare(words[i]).lower() in _SEGMENT_KEYWORDS
+                              or _ASSIGNMENT_RE.match(words[i])):
+        i += 1
+    return i
+
+
+def _relabel(findings: list[Finding], where: str) -> list[Finding]:
+    return [Finding("wrapped", f"a git push runs inside {where}")
+            if finding.kind == "push" else finding for finding in findings]
+
+
+def _scan_git(args: list[str]) -> list[Finding]:
+    i = 0
+    while i < len(args):
+        word = _bare(args[i])
         if word in GIT_GLOBAL_OPTIONS_WITH_VALUE:
             i += 2
-            continue
-        if word.startswith("--") and "=" in word:
+        elif word.startswith("-"):
             i += 1
+        else:
+            break
+    if i < len(args) and _bare(args[i]).lower() == "push":
+        return [Finding("push")]
+    return []
+
+
+def _scan_wrapper(name: str, args: list[str], depth: int) -> list[Finding]:
+    found: list[Finding] = []
+    for k, word in enumerate(args):
+        if _is_git_word(word) or _program(word) in _RUNNERS | _SHELLS:
+            found += _scan_words(args[k:], depth + 1)
+            if name in _JOINING:
+                joined = " ".join(_unquote_word(item) for item in args[k:])
+                found += _scan_text(joined, depth + 1)
+            break
+    if name in _SHELLS:
+        for word in args:
+            inner = _unquote_word(word)
+            if inner != word or any(char.isspace() or char in _OPERATORS[True]
+                                    for char in inner):
+                found += _scan_text(inner, depth + 1)
+    return _relabel(found, f"`{name}`")
+
+
+def _scan_words(words: list[str], depth: int) -> list[Finding]:
+    i = _command_start(words)
+    if i >= len(words):
+        return []
+    if _is_git_word(words[i]):
+        return _scan_git(words[i + 1:])
+    name = _program(words[i])
+    if name in _RUNNERS or name in _SHELLS:
+        return _scan_wrapper(name, words[i + 1:], depth)
+    return []
+
+
+def _merge(passes: list[list[Finding]]) -> list[Finding]:
+    """Union of blocking findings; pushes counted per pass, not summed,
+    because both passes normally see the same push."""
+    blocking: list[Finding] = []
+    for findings in passes:
+        for finding in findings:
+            if finding.kind != "push" and finding not in blocking:
+                blocking.append(finding)
+    pushes = max((sum(f.kind == "push" for f in findings) for findings in passes),
+                 default=0)
+    return blocking + [Finding("push")] * pushes
+
+
+def _scan_text(text: str, depth: int = 0) -> list[Finding]:
+    if depth > _MAX_DEPTH:
+        return ([Finding("unparsed", "the command nests wrappers too deeply "
+                         "to check and mentions git and push")]
+                if _mentions_push(text) else [])
+    joined = _CONTINUATION_RE.sub(" ", text)
+    variants = [(True, joined), (False, text)]
+    if joined != text:
+        variants.append((False, joined))
+    passes: list[list[Finding]] = []
+    for posix, source in variants:
+        tokens = _tokens(source, posix)
+        if tokens is None:
             continue
-        if word.startswith("-"):
-            i += 1
-            continue
-        return False
-    return False
+        found: list[Finding] = []
+        for words, piped in _segments(tokens, posix):
+            start = _command_start(words)
+            if (piped and start < len(words)
+                    and _program(words[start]) in _SHELLS
+                    and PUSH_RE.search(text)):
+                found.append(Finding("wrapped", "a git push is piped into "
+                                     f"`{_program(words[start])}`"))
+            found += _scan_words(words, depth)
+        if not posix:
+            # "$(...)" and "`...`" still run inside double quotes.
+            for token in tokens:
+                if token.startswith('"') and ("$(" in token or "`" in token):
+                    found += _relabel(_scan_text(_unquote_word(token), depth + 1),
+                                      "a command substitution")
+        passes.append(found)
+    if not passes:
+        return ([Finding("unparsed", "the command could not be parsed and "
+                         "mentions git and push")]
+                if _mentions_push(text) else [])
+    return _merge(passes)
+
+
+def publication_findings(command: str) -> list[Finding]:
+    """Every push-like act this guard can see in one command line."""
+    return _scan_text(command)
+
+
+def _direct_push_candidate(command: str) -> bool:
+    """True when the line contains any push this guard must examine."""
+    return bool(publication_findings(command))
 
 
 def push_spec(command: str) -> tuple[str | None, str | None, str | None]:
@@ -415,7 +640,18 @@ def dispatch(command: str, *, cwd: str | None = None) -> int:
               "the improvement loop.", file=sys.stderr)
         return 2
 
-    if _direct_push_candidate(command):
+    findings = publication_findings(command)
+    if findings:
+        refused = [finding for finding in findings if finding.kind != "push"]
+        if refused:
+            print(f"PUSH BLOCKED: {refused[0].detail}; only one standalone "
+                  "`git [-C repo] push <remote> ...` command is checked "
+                  "before it runs.", file=sys.stderr)
+            return 2
+        if len(findings) > 1:
+            print("PUSH BLOCKED: push command must contain exactly one git "
+                  "push.", file=sys.stderr)
+            return 2
         repo, remote, error = push_spec(command)
         if error:
             print(f"PUSH BLOCKED: {error}.", file=sys.stderr)
