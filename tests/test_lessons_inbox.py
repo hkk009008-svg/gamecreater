@@ -229,6 +229,12 @@ class TestTruncationGuard(unittest.TestCase):
         'eval "tee memory/LESSONS.md </dev/null"',
         "env eval 'echo x > memory/LESSONS.md'",
         "trap 'echo x > memory/LESSONS.md' EXIT",
+        # An unquoted heredoc runs its substitutions whatever reads the body.
+        'cat <<EOF\n$(tee memory/LESSONS.md </dev/null)\nEOF',
+        'cat <<EOF\n`tee memory/LESSONS.md </dev/null`\nEOF',
+        'cat <<-EOF\n\tnote: $(echo x > memory/LESSONS.md) done\n\tEOF',
+        'cat >> notes.md <<EOF\n- $(date)\n- $(cat draft.md\n  > memory/LESSONS.md)\nEOF',
+        'cat <<EOF\nunclosed $(echo x > memory/LESSONS.md\nEOF',
     ]
     ALLOWED = [
         'cat >> memory/LESSONS.md <<EOF\n- lesson\nEOF',
@@ -255,6 +261,10 @@ class TestTruncationGuard(unittest.TestCase):
         'echo x >> memory/LESSONS.md 2>&1',
         'diff <(cat memory/LESSONS.md) other.md',
         "eval 'echo x >> memory/LESSONS.md'",
+        # A quoted delimiter keeps the body literal; plain text is not run.
+        "cat <<'EOF'\n$(tee memory/LESSONS.md </dev/null)\nEOF",
+        'cat <<"EOF"\n`tee memory/LESSONS.md </dev/null`\nEOF',
+        'cat >> memory/LESSONS.md <<EOF\n- $(date) run | tee LESSONS.md\nEOF',
     ]
 
     def test_guard_stays_fast_on_long_lines(self):

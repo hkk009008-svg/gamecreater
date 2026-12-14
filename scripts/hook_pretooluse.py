@@ -742,24 +742,113 @@ def _names_inbox(word: str) -> bool:
     return re.split(r"[\\/:=]", _bare(word))[-1].strip().lower() == _INBOX
 
 
-def _strip_heredocs(text: str) -> str:
-    """Drop heredoc bodies, except those fed to a shell (which run)."""
+def _closing_paren(text: str, start: int) -> int | None:
+    """Index of the ')' that closes a '(' opened just before start."""
+    depth, i, n = 1, start, len(text)
+    while i < n:
+        char = text[i]
+        if char == "\\":
+            i += 2
+            continue
+        if char in "'\"":
+            end = i + 1
+            while end < n and text[end] != char:
+                end += 2 if char == '"' and text[end] == "\\" else 1
+            if end >= n:
+                return None
+            i = end + 1
+            continue
+        if char == "(":
+            depth += 1
+        elif char == ")":
+            depth -= 1
+            if depth == 0:
+                return i
+        i += 1
+    return None
+
+
+def _substitutions(text: str, literal_quotes: bool = False
+                   ) -> tuple[str, list[str]] | None:
+    """(text with each $(...), `...`, <(...) and >(...) replaced by the word
+    `$_`, the scripts inside them), or None when one never closes.
+
+    With literal_quotes (a heredoc body) quotes outside a substitution are
+    plain text and process substitution is not recognized.
+    """
     out: list[str] = []
-    pending: list[tuple[str, bool, bool]] = []
+    scripts: list[str] = []
+    i, n, double = 0, len(text), False
+    while i < n:
+        char = text[i]
+        following = text[i + 1] if i + 1 < n else ""
+        if char == "\\":
+            out.append(text[i:i + 2])
+            i += 2
+        elif not literal_quotes and char == "'" and not double:
+            end = text.find("'", i + 1)
+            if end < 0:
+                return None
+            out.append(text[i:end + 1])
+            i = end + 1
+        elif not literal_quotes and char == '"':
+            double = not double
+            out.append(char)
+            i += 1
+        elif char == "`":
+            end = i + 1
+            while end < n and text[end] != "`":
+                end += 2 if text[end] == "\\" else 1
+            if end >= n:
+                return None
+            scripts.append(text[i + 1:end])
+            out.append(" $_ ")
+            i = end + 1
+        elif following == "(" and (char == "$" or (
+                char in "<>" and not double and not literal_quotes)):
+            end = _closing_paren(text, i + 2)
+            if end is None:
+                return None
+            scripts.append(text[i + 2:end])
+            out.append(" $_ ")
+            i = end + 1
+        else:
+            out.append(char)
+            i += 1
+    return "".join(out), scripts
+
+
+def _strip_heredocs(text: str) -> str:
+    """Drop heredoc bodies, except those fed to a shell (which run).
+
+    A body under an unquoted delimiter still runs its $(...) and `...`
+    before the receiving program reads it, whatever that program is, so the
+    scripts inside them are kept as lines of their own. A quoted delimiter
+    ('EOF' or "EOF") makes the body literal text.
+    """
+    out: list[str] = []
+    pending: list[tuple[str, bool, bool, bool, list[str]]] = []
     for line in text.split("\n"):
         if pending:
-            delimiter, dash, keep = pending[0]
+            delimiter, dash, keep, expands, body = pending[0]
             candidate = line.rstrip("\r")
             if (candidate.lstrip("\t") if dash else candidate) == delimiter:
                 pending.pop(0)
+                if expands:
+                    found = _substitutions("\n".join(body), literal_quotes=True)
+                    # A substitution that never closes keeps the whole body.
+                    out.extend(body if found is None else found[1])
             elif keep:
                 out.append(line)
+            else:
+                body.append(line)
             continue
         out.append(line)
         for match in _HEREDOC_RE.finditer(line):
             runs = any(_program(word) in _SHELLS
                        for word in re.split(r"[\s|;&()]+", line) if word)
-            pending.append((match.group(3), bool(match.group(1)), runs))
+            pending.append((match.group(3), bool(match.group(1)), runs,
+                            not runs and not match.group(2), []))
     # A body that never ends is not a heredoc this guard understands.
     return text if pending else "\n".join(out)
 
