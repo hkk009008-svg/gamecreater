@@ -71,7 +71,8 @@ EDITOR_RE = re.compile(
 # `>>` stays legal -- appending is the inbox's whole job. Deliberately
 # narrow: this guards the named files against shell truncation, it does not
 # try to police every editing tool (check_lessons_inbox.py is the detector
-# for those).
+# for those). inbox_truncation() is the check; this pattern is only its
+# fallback for a line that cannot be tokenized.
 INBOX_TRUNCATE_RE = re.compile(
     r"(?:(?<!>)>(?!>)|\btee\b(?!\s+-a)[^|;&]*?|\bSet-Content\b[^|;&\n]*?"
     r")"
@@ -697,6 +698,220 @@ def _direct_push_candidate(command: str) -> bool:
     return bool(publication_findings(command))
 
 
+# --- lessons inbox truncation --------------------------------------------
+# Words are matched as the shell would see them (quotes and escapes gone),
+# so a quoted mention such as a commit message is not a redirect, and the
+# body of a heredoc being appended is text, not commands.
+
+_INBOX = "lessons.md"
+_HEREDOC_RE = re.compile(r"<<(?!<)(-?)\s*(['\"]?)([A-Za-z_][A-Za-z0-9_]*)\2")
+_DOTNET_WRITE_RE = re.compile(
+    r"\[(?:System\.)?IO\.File\]\s*::\s*"
+    r"(?:WriteAll(?:Text|Lines|Bytes)|Create(?:Text)?)\s*\(\s*([^,)]*)",
+    re.IGNORECASE)
+_APPEND_SWITCH_RE = re.compile(
+    r"-(?:-?a(?:p(?:p(?:e(?:n(?:d)?)?)?)?)?|[ip]*a[aip]*)", re.IGNORECASE)
+_OVERWRITE_ANY = {"set-content", "sc", "clear-content", "clc", "truncate"}
+_TEES = {"tee", "tee-object"}
+_NEW_ITEMS = {"new-item", "ni"}
+_COPIES = {"cp", "mv", "install", "copy", "move", "copy-item", "move-item",
+           "cpi", "mi"}
+_COPY_VALUE_OPTIONS = {"-t", "-S", "-m", "-o", "-g", "--suffix",
+                       "--target-directory", "--mode", "--owner", "--group"}
+_INBOX_COMMANDS = _OVERWRITE_ANY | _TEES | _NEW_ITEMS | _COPIES | {"dd"}
+
+
+def _names_inbox(word: str) -> bool:
+    """True when the word, as a path or a -Param:path / of=path value,
+    ends in the file name LESSONS.md (any case)."""
+    return re.split(r"[\\/:=]", _bare(word))[-1].strip().lower() == _INBOX
+
+
+def _strip_heredocs(text: str) -> str:
+    """Drop heredoc bodies, except those fed to a shell (which run)."""
+    out: list[str] = []
+    pending: list[tuple[str, bool, bool]] = []
+    for line in text.split("\n"):
+        if pending:
+            delimiter, dash, keep = pending[0]
+            candidate = line.rstrip("\r")
+            if (candidate.lstrip("\t") if dash else candidate) == delimiter:
+                pending.pop(0)
+            elif keep:
+                out.append(line)
+            continue
+        out.append(line)
+        for match in _HEREDOC_RE.finditer(line):
+            runs = any(_program(word) in _SHELLS
+                       for word in re.split(r"[\s|;&()]+", line) if word)
+            pending.append((match.group(3), bool(match.group(1)), runs))
+    # A body that never ends is not a heredoc this guard understands.
+    return text if pending else "\n".join(out)
+
+
+def _copy_overwrites_inbox(name: str, args: list[str]) -> bool:
+    destinations: list[str] = []
+    sources: list[str] = []
+    positionals: list[str] = []
+    named_source = into_directory = False
+    i, options = 0, True
+    while i < len(args):
+        word = args[i]
+        bare = _bare(word)
+        i += 1
+        if options and bare == "--":
+            options = False
+            continue
+        is_cmd_switch = (name in {"copy", "move"}
+                         and re.fullmatch(r"/-?[A-Za-z]{1,2}", bare))
+        if options and (bare.startswith("-") and len(bare) > 1 or is_cmd_switch):
+            key, _, inline = bare.partition(":") if not bare.startswith("--") \
+                else bare.partition("=")
+            param = key.lstrip("-").lower()
+            into_directory = into_directory or key in {"-t", "--target-directory"}
+            if key in _COPY_VALUE_OPTIONS and not inline:
+                i += 1  # its value is a directory, suffix or mode
+                continue
+            if len(param) >= 2 and "destination".startswith(param):
+                destinations.append(inline or (args[i] if i < len(args) else ""))
+                i += 0 if inline else 1
+            elif param and any(p.startswith(param) for p in
+                               ("path", "literalpath", "pspath", "lp")) \
+                    and not key.startswith("--"):
+                sources.append(inline or (args[i] if i < len(args) else ""))
+                named_source = True
+                i += 0 if inline else 1
+            continue
+        positionals.append(word)
+    if into_directory:
+        sources.extend(positionals)  # -t DIR: every operand is a source
+    elif positionals and (len(positionals) >= 2 or named_source):
+        destinations.append(positionals[-1])
+        sources.extend(positionals[:-1])
+    return (any(_names_inbox(word) for word in destinations)
+            and not any(_names_inbox(word) for word in sources))
+
+
+def _command_truncates_inbox(words: list[str], posix: bool, depth: int) -> bool:
+    i = _command_start(words)
+    # Runners (sudo, env, timeout, nice ...) and their options come first.
+    while i < len(words) and _program(words[i]) in _RUNNERS - {"find", "xargs"}:
+        i += 1
+        while i < len(words) and (_bare(words[i]).startswith("-")
+                                  or _ASSIGNMENT_RE.match(words[i])
+                                  or re.fullmatch(r"[0-9.]+[smhd]?",
+                                                  _bare(words[i]))):
+            i += 1
+    if i >= len(words):
+        return False
+    name, args = _program(words[i]), words[i + 1:]
+    for word in args:
+        if "$(" in word or "`" in word:
+            if _inbox_text(_unquote_word(word), depth + 1):
+                return True
+    if name in _SHELLS:
+        for k, word in enumerate(args):
+            inner = _unquote_word(word)
+            if (inner != word or any(char.isspace() for char in inner)) \
+                    and _inbox_text(inner, depth + 1):
+                return True
+            if _program(word) in _INBOX_COMMANDS | _RUNNERS | _SHELLS:
+                return _command_truncates_inbox(args[k:], posix, depth + 1)
+        return False
+    named = [word for word in args if _names_inbox(word)]
+    if name in _OVERWRITE_ANY:
+        return bool(named)
+    if name in _TEES:
+        return bool(named) and not any(
+            _APPEND_SWITCH_RE.fullmatch(_bare(word)) for word in args)
+    if name in _NEW_ITEMS:
+        return bool(named) and any(
+            re.fullmatch(r"-f(?:o(?:r(?:c(?:e)?)?)?)?(?::.*)?", _bare(word),
+                         re.IGNORECASE) for word in args)
+    if name == "dd":
+        return (any(_bare(word).lower().startswith("of=") and _names_inbox(word)
+                    for word in args)
+                and not any("notrunc" in _bare(word).lower() for word in args))
+    if name in _COPIES:
+        return _copy_overwrites_inbox(name, args)
+    return False
+
+
+def _tokens_truncate_inbox(tokens: list[str], posix: bool, depth: int) -> bool:
+    words: list[str] = []
+    target: str | None = None  # "truncate" or "other" while a target is due
+    for token in [*tokens, ";"]:
+        if _is_operator(token, posix):
+            core = token
+            for redirect in (">&", "&>", ">|"):
+                core = core.replace(redirect, "")
+            if any(char in _SEPARATOR_CHARS for char in core):
+                if _command_truncates_inbox(words, posix, depth):
+                    return True
+                words = []
+            if ">" in token or "<" in token:
+                target = ("truncate" if ">" in token and ">>" not in token
+                          and "<" not in token and "(" not in token
+                          else "other")
+            continue
+        if target:
+            if target == "truncate" and _names_inbox(token):
+                return True
+            target = None
+            continue
+        if token in ("{", "}"):
+            if _command_truncates_inbox(words, posix, depth):
+                return True
+            words = []
+            continue
+        if token.startswith("{"):
+            if _command_truncates_inbox(words, posix, depth):
+                return True
+            words, token = [], token[1:]
+        closes = token.endswith("}") and "{" not in token
+        if closes:
+            token = token[:-1]
+        if token:
+            words.append(token)
+        if closes:
+            if _command_truncates_inbox(words, posix, depth):
+                return True
+            words = []
+    return False
+
+
+def _inbox_text(text: str, depth: int) -> bool:
+    if depth > _MAX_DEPTH:
+        return bool(INBOX_TRUNCATE_RE.search(text))
+    if any(_names_inbox(match.group(1))
+           for match in _DOTNET_WRITE_RE.finditer(text)):
+        return True
+    stripped = _strip_heredocs(text)
+    joined = _CONTINUATION_RE.sub(" ", stripped)
+    variants = [(True, joined), (False, stripped)]
+    if joined != stripped:
+        variants.append((False, joined))
+    parsed = False
+    for posix, source in variants:
+        tokens = _tokens(source, posix)
+        if tokens is None:
+            continue
+        parsed = True
+        if _tokens_truncate_inbox(tokens, posix, depth):
+            return True
+    # Unparseable: fall back to the plain pattern (fail closed).
+    return not parsed and bool(INBOX_TRUNCATE_RE.search(text))
+
+
+def inbox_truncation(command: str) -> bool:
+    """True when the line would overwrite or empty a file named LESSONS.md:
+    a truncating redirect (>, >|, &>, 2>), tee/Tee-Object without append,
+    Set-Content, Clear-Content, truncate, New-Item -Force, dd of= without
+    notrunc, a copy or move onto it from another file, or a .NET File
+    write. Out-File is checked by outfile_truncates_inbox."""
+    return _inbox_text(command, 0)
+
+
 def push_spec(command: str) -> tuple[str | None, str | None, str | None]:
     """Return (repo, remote, error) for the sole accepted push grammar.
 
@@ -854,7 +1069,7 @@ def shell_workdir(tool_name: str, tool_input: dict) -> str | None:
 
 
 def dispatch(command: str, *, cwd: str | None = None) -> int:
-    if INBOX_TRUNCATE_RE.search(command) or outfile_truncates_inbox(command):
+    if inbox_truncation(command) or outfile_truncates_inbox(command):
         print("inbox-guard: that command TRUNCATES a lessons inbox "
               "(single '>' / Set-Content / Out-File / tee without append). "
               "Lessons are append-only; use '>>' to add, and distill-an-arc "
